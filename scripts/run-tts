@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Local streaming Qwen3-TTS server on 127.0.0.1:8881 (.venv-models); voices come from voices/.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export PYTHONPATH="src${PYTHONPATH:+:${PYTHONPATH}}"
+exec .venv-models/bin/python -m voice_plane.tts_server \
+  --port "${TTS_PORT:-8881}" \
+  --model "${TTS_MODEL:-mlx-community/Qwen3-TTS-12Hz-0.6B-Base-8bit}" \
+  --voices "${VOICES_DIR:-voices}"

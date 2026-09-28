@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Local Gemma 4 speech recognition: OpenAI-compatible server on 127.0.0.1:8081 (.venv-models).
+set -euo pipefail
+cd "$(dirname "$0")/.."
+exec .venv-models/bin/python -m mlx_vlm.server \
+  --host 127.0.0.1 \
+  --port "${ASR_PORT:-8081}" \
+  --model "${ASR_MODEL:-mlx-community/gemma-4-e4b-it-4bit}" \
+  --max-tokens 256

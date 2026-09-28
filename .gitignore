@@ -1,0 +1,17 @@
+.venv/
+.venv-models/
+.env
+.env.*
+!.env.example
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+node_modules/
+dist/
+*.egg-info/
+models/
+*.wav
+*.pcm
+.DS_Store
+voices/*
+!voices/README.md

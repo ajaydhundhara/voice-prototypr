@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Voice Plane</title>
+  </head>
+  <body>
+    <main>
+      <header>
+        <span class="eyebrow">BROWSER AUDIO LAB</span>
+        <h1>Voice Plane<span>.</span></h1>
+        <p>A little conversation, in your own language.</p>
+      </header>
+      <section class="notice">
+        <strong>You’re speaking with AI.</strong> In live mode, audio passes
+        through LiveKit Cloud and transcript text goes to the configured
+        language model. This harness keeps conversation in memory only.
+      </section>
+      <form id="access-form">
+        <label for="code">Demo access code</label>
+        <div class="row">
+          <input
+            id="code"
+            type="password"
+            autocomplete="off"
+            required
+            maxlength="256"
+          /><button>Unlock</button>
+        </div>
+      </form>
+      <section class="studio" aria-label="Voice controls">
+        <div class="orb" aria-hidden="true">
+          <span></span><span></span><span></span><span></span><span></span>
+        </div>
+        <p id="connection" role="status">Checking service…</p>
+        <div class="states">
+          <span id="listening">Microphone off</span
+          ><span id="response">Idle</span>
+        </div>
+        <div class="controls">
+          <button id="start" disabled>Start conversation</button
+          ><button id="mute" class="secondary" disabled>Mute</button
+          ><button id="end" class="secondary" disabled>End</button>
+        </div>
+        <button id="enable-audio" class="secondary" hidden>Enable sound</button>
+        <p class="hint">
+          Hindi, English, or a little of both. Use a headset for the clearest
+          interruption test.
+        </p>
+      </section>
+      <p id="error" role="alert"></p>
+      <form id="fake-form" hidden>
+        <label for="text"
+          >Fake mode · text simulation (no microphone or speech playback)</label
+        >
+        <div class="row">
+          <input
+            id="text"
+            maxlength="2000"
+            placeholder="Namaste, kaise ho?"
+            required
+          /><button>Send</button>
+        </div>
+      </form>
+      <section class="conversation">
+        <h2>Conversation</h2>
+        <p id="empty">Your final transcript will appear here.</p>
+        <ol id="transcripts" aria-live="polite"></ol>
+      </section>
+      <details>
+        <summary>Diagnostics</summary>
+        <p>
+          Timing events and audio settings only. Playback measurements are
+          browser observations, not proof of acoustic silence.
+        </p>
+        <button id="export" class="secondary">Export timing data</button>
+        <pre id="diagnostics"></pre>
+      </details>
+      <footer>One session · No recording · No business actions</footer>
+    </main>
+    <script type="module" src="/src/browser/main.ts"></script>
+  </body>
+</html>

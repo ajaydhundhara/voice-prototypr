@@ -1,0 +1,174 @@
+Hi claude I want to build a voice AI chatbot that can talk in hinglish. And there should be a infrastructure of setting up the policies on which a agent can do voice conversation with people.
+Design a good infrastructure for this  by putting all the components together.
+
+Searched the web
+Real estate is a strong fit for a voice agent. Indian developers and brokers get large volumes of portal leads, most of which go cold because no one calls back fast enough. It is also more regulated than order support, so the policy engine matters more here. Here's how I'd approach it.
+
+1. Pick the first use case
+Use case	Who pays	Difficulty
+Lead qualification + site-visit booking (answer enquiries, call back fresh portal leads within minutes)	Builders, brokers	Medium
+Site-visit reminders and confirmations	Builders, brokers	Low
+Rental enquiry screening	Brokers, rental platforms	Medium
+Payment-milestone reminders for existing buyers	Builders	Medium, sensitive
+I'd start with lead qualification + site-visit booking. Its value is easy to measure (site visits booked, cost per qualified lead compared with human telecallers), and your contacts can become your first pilot customers.
+
+A caution about the contacts themselves: cold-calling people from a personal contact list is promotional calling. Under TRAI's 2025 rules, promotional calls must use 140-series numbers and can only reach customers who have given valid consent and are not on the DND list. Treat your contacts as design partners (builders or brokers who give you their consented leads), not as a call list. 
+Rootle
+
+2. Requirements for the agent
+Persona: A property advisor for one specific project, speaking warm, professional Hinglish. It must never claim to be human.
+
+Call flow:
+
+Disclose that it's an AI and the call is recorded, and confirm the person made an enquiry.
+Qualify the lead.
+Answer project questions.
+Book a site visit.
+Send details on WhatsApp.
+Hand hot leads to a salesperson.
+Data to capture:
+
+Budget range (in lakh or crore)
+Preferred location or sector
+BHK configuration
+Self-use or investment
+Possession timeline (ready-to-move or under construction)
+Whether they need a home loan
+Who makes the decision (spouse, family)
+Preferred visit slot
+Tools:
+
+Search over the project brochure, FAQ, and price sheet (RAG)
+Unit availability lookup
+Site-visit calendar booking
+Pushing the lead to the CRM (LeadSquared, Zoho, and Salesforce are common in Indian real estate)
+Sending a WhatsApp template with the brochure and location pin
+Transferring to a salesperson
+Success metrics:
+
+Share of leads contacted within 5 minutes
+Qualification accuracy compared with a human review
+Site visits booked per 100 leads
+Zero critical policy violations
+3. Policy definitions for real estate
+These go into the policy engine as enforceable rules, not just prompt text.
+
+Calling policy (checked before any outbound call):
+
+Verified consent record exists for the lead.
+DND scrub passes.
+Calls only between 9 AM and 9 PM. TRAI compliance guides list restricting outbound calls to 9 AM to 9 PM local time among the requirements. 
+Frejun
+A maximum number of attempts per lead.
+Correct number series.
+If you use automated calling, the 2025 amendment requires senders to notify their Originating Access Provider in advance and in writing about the use and intended objective of such technology. 
+Frejun
+Opt-out policy:
+Phrases like "mujhe call mat karo" or "not interested" end the pitch immediately and mark the lead do-not-call across all channels.
+
+Accuracy and RERA policy:
+
+State only facts found in the approved project documents: RERA registration number, carpet area, amenities, possession date.
+Never guarantee returns, rental yield, or price appreciation.
+Never promise a possession date different from the registered one.
+If the answer isn't in the knowledge base, say "main confirm karke batati hoon" and create a follow-up task.
+Pricing policy:
+
+Quote only from the current price sheet, and state whether a figure is base price or all-inclusive.
+Mention only offers that appear on the approved offer list.
+Any negotiation goes to a human.
+Advice boundaries:
+No legal opinions on title or disputes, no specific loan eligibility or tax advice. These are redirected to the sales team or the relevant professional.
+
+Fair-treatment policy:
+Never filter, steer, or comment on buyers by religion, caste, food habits, or community, even when the caller asks. Discriminatory screening by housing societies is a real issue in India, and the agent must not take part in it.
+
+Escalation triggers (transfer to a human):
+
+Hot lead: budget matches and they want to visit this week.
+Negotiation or bulk purchase.
+NRI buyer.
+A complaint or legal question.
+The caller explicitly asks for a person.
+Privacy (DPDP Act):
+
+Record the purpose of the call and the consent behind it.
+Redact PII in logs.
+Set a retention period.
+Share lead data only with the builder or broker the lead enquired about.
+4. Pipeline changes for this domain
+STT:
+
+Add keyword boosting for project names, localities (such as "Dwarka Expressway", "Sector 150"), and property terms (BHK, carpet area, super area, lakh, crore).
+Normalize spoken amounts: "ek crore bees lakh" becomes 12000000.
+TTS:
+The reverse normalization. "₹1.2 Cr" must be spoken as "ek crore bees lakh", and "3BHK" as "three BHK".
+
+Knowledge base:
+Version the brochures and price sheets and tag every answer with its source document. Answers from an outdated price sheet are your biggest risk.
+
+New components you'll need:
+
+An outbound dialer and scheduler, with the calling policy gate in front of it.
+Answering-machine detection, to hang up on voicemail and retry later.
+WhatsApp Business API integration, since real-estate buyers in India expect the brochure and location on WhatsApp.
+LLM:
+Real-estate calls are longer and more open-ended than order support, so use a stronger model. Summarize the conversation history to control cost.
+
+5. How to proceed
+Weeks 0–1: Customer discovery. Talk to 3–5 contacts, and pick one builder or broker with a live project and steady portal leads as your design partner. From them, collect the brochure, price sheet, top 50 FAQs, CRM access, and 50–100 recorded telecaller calls (with consent). Those recordings are your best source of real Hinglish patterns.
+Weeks 2–3: Inbound first. Build an agent that answers calls to the project's advertised number. This avoids outbound-calling compliance while you tune STT, the knowledge base, and the policies.
+Week 4: Compliance setup. Have your design partner, as the Principal Entity, complete DLT registration and get the right number series through a provider such as Exotel. Get a lawyer to review the consent and calling policy.
+Weeks 5–6: Speed-to-lead callbacks. Call fresh consented portal leads within minutes, running side by side with their human telecallers, and compare results.
+Then: Add site-visit reminders, and approach your other contacts with real numbers from the pilot.
+To tailor this further: are your contacts mostly builders, brokers, or buyers and investors? That decides whether you build for a developer's sales team or a broker's multi-project inventory.
+
+Ok , I already have a reference project for voice agent that have a voice ai pipeline , whatsapp bot app for sales supervisor and a crm integration we have to check which concepts and decisions are relavent to this project and give us some checks that we need to cover here. So write a prompt that I can paste in that project in claude code and take output here for further disscussion.
+
+Listing checklist areas covering telephony, STT, TTS, and guardrails.
+Paste the prompt below into Claude Code from the root of your reference project. It asks for a read-only audit, so nothing in the project gets changed, and it ends with a condensed summary you can paste back here.
+
+You are auditing this codebase (voice AI agent + WhatsApp bot for sales supervisors + CRM integration) to decide what can be reused for a NEW project. Do NOT modify any code, run live calls, or print secrets/API keys. This is a read-only audit.
+
+## Target project context
+We are building a Hinglish (Hindi-English code-mixed) voice AI agent for Indian real estate:
+- Use case: qualify property leads (budget in lakh/crore, location, BHK, self-use vs investment, possession timeline, loan need, decision-maker) and book site visits. Start with inbound calls, then outbound callbacks to fresh consented portal leads.
+- Pipeline: telephony (Indian numbers, SIP/WebRTC) -> VAD + turn detection + barge-in -> streaming STT (Hinglish) -> LLM orchestrator (state machine, tools, RAG over brochures/price sheets) -> streaming TTS (Hinglish). Latency target: p50 < 1.0s, p95 < 1.6s from end of user speech to first bot audio.
+- Policy engine: rules enforced in code/config (not only in prompts), versioned, checked at 4 points: before an outbound call (consent, DND scrub, 9am-9pm calling window, attempt limits, correct 140-series number), at call start (AI + recording disclosure), every turn (input guard + output guard before TTS), and every tool call (authorization + limits).
+- Real-estate policies: only state facts from approved project docs (RERA number, carpet area, possession date); never guarantee returns/appreciation; quote prices only from the current price sheet; no negotiation or unapproved discounts (escalate); no legal/loan/tax advice; never filter or steer buyers by religion/caste/food habits/community; instant opt-out handling ("call mat karo" -> do-not-call everywhere); escalation to a human for hot leads, negotiation, NRI buyers, complaints, or explicit requests.
+- Privacy: India DPDP Act - consent and purpose records, PII redaction in logs, recording retention, India-region hosting.
+- WhatsApp: send brochure/location to leads; supervisors get hot-lead alerts and handoffs.
+
+## Step 1 - Explore
+Explore the repo thoroughly (README, configs, env examples, docker/infra files, entry points, dependency manifests). Use subagents in parallel if the repo is large. Build an accurate map before judging anything.
+
+## Step 2 - Audit against these checks
+For every check give: Status (Present / Partial / Missing / Unknown / N/A), Evidence (file paths + line numbers or function names), and a one-line note. If you cannot verify something, mark it Unknown. Do not guess.
+
+A. Architecture: components, languages, frameworks (e.g. LiveKit/Pipecat/custom), how services talk to each other, deployment setup, hosting region.
+B. Telephony: provider, Indian number support, SIP vs WebRTC, codec/resampling, call recording, warm transfer to human, outbound dialer, answering-machine detection, number-series (140/160x) readiness.
+C. VAD / turn detection / barge-in: VAD used, endpointing/silence config, whether interruptions cancel both LLM stream and TTS playback.
+D. STT: provider/model, streaming vs batch, Hindi/Hinglish language config, output script normalization (Devanagari vs Roman), keyword/vocabulary boosting, spoken-number normalization (lakh/crore).
+E. LLM orchestrator: model(s) and fallback, where prompts live, state machine vs free-form, tool calling, RAG and knowledge-base versioning, conversation history management/summarization, prompt caching, filler responses during slow tools.
+F. TTS: provider/voice, streaming, text normalization (Rs amounts, crore/lakh, BHK, dates, phone numbers), instant stop on barge-in.
+G. Latency: per-stage timing instrumentation, streaming end-to-end, any measured numbers.
+H. Policy and guardrails: where rules live (prompt / code / config / DB), versioning and rollout, input guard, output guard, tool authorization and limits, pre-call gate (consent, DND, calling hours, attempts), opt-out handling, AI/recording disclosure, escalation triggers, forbidden-claims checks.
+I. Domain fit: lead qualification fields, site-visit scheduling, inventory/price-sheet source of truth, multi-project or multi-client (multi-tenant) agent configuration.
+J. WhatsApp supervisor bot: API used (official WhatsApp Business API vs unofficial), opt-in and template handling, supervisor features (alerts, handoff, call summaries, approvals), authentication and role-based access.
+K. CRM integration: which CRM, field mapping, sync direction, lead dedupe, idempotency, retries and failure handling, whether transcripts/summaries/outcomes/consent flags are written back.
+L. Privacy and security: PII redaction in logs, recording storage and retention, encryption, secrets management, access control, consent/purpose records.
+M. Observability and testing: tracing, transcript storage, call outcome tracking, unit/integration tests, conversation test suites or evals, dashboards, alerting.
+N. Reliability and scale: concurrency limits, vendor outage fallbacks, fallback to human queue, rate limiting, error handling.
+O. Cost: per-call or per-minute cost tracking by component.
+
+## Step 3 - Output
+Write the full report to `docs/realestate-voice-agent-audit.md` with:
+1. Project snapshot (max 15 lines): what it does, stack, key architecture decisions.
+2. Checklist table: ID | Check | Status | Evidence | Note.
+3. Architecture decisions worth reusing, and decisions to change for the new project, with reasons.
+4. Top 10 gaps, ranked by priority (Critical / High / Medium), each with effort (S/M/L) and a suggested fix.
+5. Reuse plan: components to reuse as-is, adapt, or rebuild.
+6. Open questions only a human can answer.
+
+Then print in chat a CONDENSED version (max ~150 lines) of sections 1, 3, 4, 5 and 6 plus only the Partial/Missing/Unknown rows of the checklist, so I can paste it into another conversation.
+When you bring the condensed output back, we can use it to decide the build plan: what to reuse, what the policy engine needs, and what to fix first.

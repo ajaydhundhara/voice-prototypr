@@ -1,0 +1,37 @@
+from collections.abc import AsyncIterator
+from dataclasses import dataclass
+from typing import Protocol
+
+
+@dataclass(frozen=True)
+class Transcript:
+    text: str
+    confidence: float | None = None
+
+
+@dataclass(frozen=True)
+class PCM:
+    data: bytes
+    sample_rate: int
+
+
+class Recognizer(Protocol):
+    async def transcribe(self, audio: bytes) -> Transcript: ...
+
+
+class Conversation(Protocol):
+    def stream(self, history: list[dict[str, str]]) -> AsyncIterator[str]: ...
+
+
+class Synthesizer(Protocol):
+    def stream(self, text: str) -> AsyncIterator[PCM]: ...
+
+
+class SegmentValidator(Protocol):
+    def allow(self, text: str) -> bool: ...
+
+
+class Playback(Protocol):
+    async def write(self, chunk: PCM) -> None: ...
+    async def drain(self) -> None: ...
+    def clear(self) -> None: ...

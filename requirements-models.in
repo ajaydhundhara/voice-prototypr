@@ -1,0 +1,8 @@
+# Local model servers (Apple Silicon only). Installed into .venv-models, separate from the app.
+mlx==0.32.2
+mlx-vlm==0.6.17
+mlx-audio==0.5.1
+mlx-lm==0.31.3
+fastapi==0.141.1
+uvicorn==0.54.0
+transformers==5.16.1  # version the reference runs these weights with
