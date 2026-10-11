@@ -11,6 +11,8 @@ Status: proposed architecture, 2026-09-26. Only the [browser voice plane](browse
 5. [Reference review](reference-review.md): evidence and reuse decisions.
 6. [Browser voice plane](browser-voice-plane.md): the implemented speech harness, its decisions and known limits.
 7. [Browser prototype task plan](browser-prototype-plan.md): the next milestone's ordered tasks and completion criteria.
+8. [Policy plane](policy-plane.md): proposed tenant policy and multi-project knowledge architecture, with a worked example.
+9. [Call script](call-script.md): Call 1 (introduction and brochure) and Call 2 (follow-up and site visit), line by line.
 
 ## Product objective
 

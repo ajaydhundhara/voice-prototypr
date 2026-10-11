@@ -147,6 +147,27 @@ summary:focus-visible {
   justify-content: center;
   flex-wrap: wrap;
 }
+.calls {
+  display: flex;
+  gap: 8px;
+  justify-content: center;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+}
+.calls button {
+  background: #20332e;
+  border-color: #40574f;
+  color: #d9e6e0;
+  font-weight: 500;
+  padding: 9px 15px;
+  font-size: 13px;
+}
+.calls button[aria-pressed="true"] {
+  background: #c5f46f;
+  border-color: transparent;
+  color: #17251b;
+  font-weight: 600;
+}
 .hint {
   font-size: 12px;
   margin-top: 20px;

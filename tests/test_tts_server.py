@@ -99,3 +99,20 @@ async def test_client_disconnect_stops_synthesis():
     }
     await asyncio.wait_for(app(scope, receive, send), 5)
     assert engine.closed and engine.produced < 10
+
+
+def test_synthesis_is_deterministic_by_default(tmp_path):
+    from voice_plane.tts_server import MlxQwen
+
+    calls = []
+
+    class Model:
+        def generate(self, **kwargs):
+            calls.append(kwargs)
+            yield type("Result", (), {"audio": np.zeros(480, dtype=np.float32)})()
+
+    engine = MlxQwen(MODEL, tmp_path)
+    engine.model, engine.voices = Model(), {"asha": {"ref_audio": "a.wav", "ref_text": "नमस्ते"}}
+    list(engine.generate("नमस्ते।", "asha", 0.25))
+    assert calls[0]["temperature"] == 0.0 and calls[0]["top_k"] == 0
+    assert calls[0]["repetition_penalty"] == 1.1 and calls[0]["ref_text"] == "नमस्ते"

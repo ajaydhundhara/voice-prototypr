@@ -1,0 +1,206 @@
+# ATS HomeKraft Grandstand: project facts. Schema: docs/specs/policy-plane.md.
+# Money is whole rupees here; the loader converts it to integer paise.
+# Source references are "<source id>@<pages>", for example "opp-doc@3" or "opp-doc@4-6".
+schema: project-facts/v1
+
+project:
+  id: grandstand
+  tenant: ats-homekraft
+  name: ATS HomeKraft Grandstand
+  phase: Phase 2, "ATS Grandstand"
+  version: 1
+  status: draft          # draft -> in_review -> published -> superseded | revoked
+  approved_by: null      # the project manager, required to publish
+  approved_at: null
+
+# Opening and pitch: the call names the project and location, then leads with these facts.
+pitch:
+  name: Grandstand
+  location: गुरुग्राम के Sector 99A, Dwarka Expressway
+  highlights: [architect, homes, open-space, clubhouse]
+
+sources:
+  - id: price-list-2026-09
+    kind: commercial
+    rank: 2
+    title: Grandstand Price List
+    file: sources/price-list-2026-09.pdf
+    sha256: c3d815fe1f94c0604018a053ae49db57c7f3dd915a220a0e43cd3c63adb8a3ad
+    effective_from: 2026-09-15
+  - id: opp-doc
+    kind: brochure
+    rank: 3
+    title: 945-26ATSHK GS Opp doc-cc
+    file: sources/opp-doc.pdf
+    sha256: 89f0a913bdc479bafdaef2d28b9f45b112938a051c14e36ced864d7619743289
+  - id: partner-highlights
+    kind: marketing_message
+    rank: 4
+    title: Project highlights text pasted by operator
+    status: excluded
+    note: >-
+      Operator confirmed on 2026-09-28 that it likely describes a different project
+      (Sector 90, 3 and 4 BHK, Japanese theme). No facts are taken from it.
+
+facts:
+  # identity
+  - {id: developer, domain: identity, text: "The project is by ATS HomeKraft.", source: opp-doc@1}
+  - {id: promoter, domain: identity, text: "The promoter is HomeKraft Infra Private Limited.", source: price-list-2026-09@2}
+  - id: rera
+    domain: identity
+    text: "The project is registered under HARERA registration number 54 of 2026, dated 17 August 2026, and can be checked on haryanarera.gov.in."
+    source: price-list-2026-09@1
+  - {id: licence, domain: identity, text: "Licence number 37 of 2013 is valid up to 2 June 2029 for 11.5875 acres.", source: opp-doc@1, speak: handoff}
+  # location
+  - {id: address, domain: location, text: "The project is in Sector 99A, Gurugram.", source: price-list-2026-09@1}
+  - {id: access, domain: location, text: "It is on Dwarka Expressway.", source: opp-doc@2}
+  # connectivity
+  - id: within-10-min
+    domain: connectivity
+    text: "Within about 10 minutes: Conscient One Mall, Euro International School, Vibrant Multispeciality Hospital, MVN Mall and Ocus Medley."
+    source: opp-doc@3
+    speak: speak_with_caveat
+    caveat: travel-time
+  - id: within-20-min
+    domain: connectivity
+    text: "Within about 20 minutes: The Esplanade Mall, Elan Miracle Mall, Global City, 32nd Avenue and Yashobhoomi."
+    source: opp-doc@3
+    speak: speak_with_caveat
+    caveat: travel-time
+  - id: within-30-min
+    domain: connectivity
+    text: "Within about 30 minutes: IGI Airport, Cyber City, Ambience Mall, Worldmark Aerocity, One Horizon Center, Hotel Trident Udyog Vihar, IMT Manesar and SGT University."
+    source: opp-doc@3
+    speak: speak_with_caveat
+    caveat: travel-time
+  - id: metro-expansion
+    domain: connectivity
+    text: "A 28.5 km Gurugram Metro expansion from Millennium City Centre to Cyber City via Dwarka Expressway is planned."
+    source: opp-doc@3
+    speak: speak_with_caveat
+    caveat: proposed
+    status: proposed
+  - id: rrts
+    domain: connectivity
+    text: "A 196 km Regional Rapid Transit System expansion is planned."
+    source: opp-doc@3
+    speak: speak_with_caveat
+    caveat: proposed
+    status: proposed
+  - id: heliport
+    domain: connectivity
+    text: "A 16-acre integrated heliport with 6 helipads is planned."
+    source: opp-doc@3
+    speak: speak_with_caveat
+    caveat: proposed
+    status: proposed
+  # development
+  - {id: land, domain: development, text: "The whole development is about 12 acres; this phase is 3.568 acres.", source: opp-doc@1-2}
+  - {id: towers, domain: development, text: "The development has 10 towers; current pricing covers towers 4, 5, 6, 7 and 10.", source: opp-doc@2}
+  - {id: homes, domain: development, text: "There are about 800 homes, with 2 residences per floor.", source: opp-doc@2}
+  - {id: open-space, domain: development, text: "About 70 percent of the site is open space.", source: opp-doc@2}
+  - {id: clubhouse, domain: development, text: "The clubhouse is 50,000 square feet.", source: opp-doc@5}
+  - {id: landscape, domain: development, text: "The landscape centres on the Lit Forest, with more than 35 landscape amenities.", source: opp-doc@2}
+  - {id: architect, domain: development, text: "The principal architect is Hafeez Contractor; landscape architecture is by Madhup Mazumder of Design Accord.", source: opp-doc@8}
+  # amenities
+  - {id: wellness, domain: amenities, text: "Wellness: reflexology path, elevated walkway, terrace landscape garden, herb garden, Lit Forest and yoga lawn.", source: opp-doc@5}
+  - {id: sport, domain: amenities, text: "Sport: swimming pool, tennis, basketball, padel and pickleball courts, cricket pitch, skating rink, jogging track and fitness court.", source: opp-doc@4-5}
+  - {id: leisure, domain: amenities, text: "Leisure: butterfly park, amphitheatre, celebration lawn, multipurpose lawn, seating nooks and adda corner.", source: opp-doc@6}
+  - {id: family, domain: amenities, text: "Family: kids' play area, kids' pool, senior citizens' pavilion, gazebo, pet park and interaction zone.", source: opp-doc@6}
+
+units:
+  - {type: 3.5 BHK, total_area_sqft: 2125, rera_carpet_sqft: 1206, balcony_sqft: 260, source: opp-doc@7}
+  - {type: 4.5 BHK, total_area_sqft: 3000, rera_carpet_sqft: 1634, balcony_sqft: 430, source: opp-doc@7}
+
+pricing:
+  source: price-list-2026-09@1
+  effective_from: 2026-09-15
+  valid_until: null
+  last_confirmed: 2026-09-15
+  rate_basis: total_area
+  excludes: [GST, preferred location charges, EDC and IDC, IFMS, electricity meter charges, club charges, piped gas, possession charges, stamp duty, registration charges, running maintenance]
+  units:
+    - {type: 3.5 BHK, rate_per_sqft: 16000, base_price: 34000000, discount: 2125000, net_price: 31875000, includes: [1 car parking, power backup up to 4 KVA]}
+    - {type: 4.5 BHK, rate_per_sqft: 16000, base_price: 48000000, discount: 3000000, net_price: 45000000, includes: [1 car parking, power backup up to 6 KVA]}
+
+offers:
+  - {id: inaugural-discount, text: "Inaugural discount of Rs 1,000 per square foot, already reflected in the inaugural price.", source: price-list-2026-09@1, effective_from: 2026-09-15, valid_until: null, last_confirmed: 2026-09-15}
+
+charges:
+  - {id: extra-parking, text: "An additional car parking space costs Rs 5,00,000, subject to availability.", amount: 500000, per: space, source: price-list-2026-09@2}
+  - {id: extra-power-backup, text: "Additional power backup costs Rs 50,000 per KVA, subject to availability.", amount: 50000, per: KVA, source: price-list-2026-09@2}
+  - {id: tds, text: "TDS of 1 percent is deducted and deposited by the buyer.", source: price-list-2026-09@2}
+
+plc:
+  source: price-list-2026-09@1
+  review: "Floor 1 of tower 10, floors 1-2 of towers 4-7, and floor 13 are not listed."
+  tables:
+    - towers: [10]
+      rows:
+        - {label: Corner units 1 and 2, rate_per_sqft: 250}
+        - {label: Garden floor, rate_per_sqft: 250}
+        - {floors: [2, 5], rate_per_sqft: 0}
+        - {floors: [6, 11], rate_per_sqft: 400}
+        - {floors: [12, 26], rate_per_sqft: 500}
+        - {floors: [27, 31], rate_per_sqft: 300}
+        - {floors: [32, 36], rate_per_sqft: 150}
+        - {floors: [37, 37], rate_per_sqft: 0}
+    - towers: [4, 5, 6, 7]
+      rows:
+        - {label: "Corner units: tower 4 units 1 and 2, tower 5 unit 2, tower 7 unit 1", rate_per_sqft: 250}
+        - {label: Garden floor, rate_per_sqft: 250}
+        - {floors: [3, 6], rate_per_sqft: 0}
+        - {floors: [7, 12], rate_per_sqft: 400}
+        - {floors: [14, 27], rate_per_sqft: 500}
+        - {floors: [28, 32], rate_per_sqft: 300}
+        - {floors: [33, 37], rate_per_sqft: 150}
+        - {floors: [38, null], rate_per_sqft: 0}
+
+payment_plans:
+  - name: 25 x 4
+    applies_to: [3.5 BHK]
+    source: price-list-2026-09@2
+    stages:
+      - {stage: On booking, percent: 10}
+      - {stage: Within 45 days of booking, percent: 15}
+      - {stage: "Ground floor roof slab, or 13 months from allotment if later", percent: 15}
+      - {stage: "10th floor roof slab, or 19 months from allotment if later", percent: 10}
+      - {stage: "20th floor roof slab, or 25 months from allotment if later", percent: 10}
+      - {stage: "Top floor roof slab, or 31 months from allotment if later", percent: 15}
+      - {stage: "Internal plaster of the unit, or 37 months from allotment if later", percent: 10}
+      - {stage: Tiling of the unit, percent: 5}
+      - {stage: Application of OC, percent: 5}
+      - {stage: Offer of possession, percent: 5}
+  - name: 20 x 5
+    applies_to: [4.5 BHK]
+    source: price-list-2026-09@2
+    stages:
+      - {stage: On booking, percent: 10}
+      - {stage: Within 45 days of booking, percent: 10}
+      - {stage: "Ground floor roof slab, or 13 months from allotment if later", percent: 10}
+      - {stage: "10th floor roof slab, or 19 months from allotment if later", percent: 10}
+      - {stage: "20th floor roof slab, or 25 months from allotment if later", percent: 10}
+      - {stage: "Top floor roof slab, or 31 months from allotment if later", percent: 10}
+      - {stage: "Internal plaster of the unit, or 37 months from allotment if later", percent: 10}
+      - {stage: Tiling of the unit, percent: 10}
+      - {stage: Application of OC, percent: 10}
+      - {stage: Offer of possession, percent: 10}
+
+investment_claims: []    # no rental or assured-return scheme in any source
+
+restricted:
+  - {id: bank-details, topic: bank account details for payments, source: price-list-2026-09@2, redirect: "Payments are made only through the details in the official booking documents."}
+  - {id: investment-figures, topic: "infrastructure investment amounts and 'rising value' claims", source: opp-doc@3}
+  - {id: track-record, topic: developer track-record statistics, source: opp-doc@8}
+
+unknown:
+  - possession date
+  - maintenance charge rate
+  - EDC, IDC, IFMS and club charge amounts
+  - applicable GST rate
+  - unit availability by tower and floor
+  - bank loan tie-ups
+  - rental income or assured returns
+  - tower heights and number of floors
+
+conflicts: []   # the seven conflicts came from partner-highlights, now excluded

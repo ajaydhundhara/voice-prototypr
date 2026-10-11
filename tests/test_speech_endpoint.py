@@ -38,10 +38,10 @@ def test_validator_rejects_nonspoken_segments(text):
     assert not HarnessValidator().allow(text)
 
 
-def feed(endpoint, milliseconds, probability):
+def feed(endpoint, milliseconds, probability, agent_speaking=False):
     events = []
     for _ in range(milliseconds // 10):
-        events += endpoint.feed(b"\x01\x00" * 160, probability)
+        events += endpoint.feed(b"\x01\x00" * 160, probability, agent_speaking)
     return events
 
 
@@ -80,3 +80,49 @@ def test_barge_in_requires_contiguous_speech(settings):
     feed(e, 10, 0)
     assert not feed(e, 190, 1)
     assert [v.kind for v in feed(e, 10, 1)] == ["interrupt"]
+
+
+def test_short_speech_over_the_agent_is_a_backchannel_not_a_turn(settings):
+    e = Endpointer(settings)
+    assert [v.kind for v in feed(e, 500, 1, agent_speaking=True)] == ["speech_started"]
+    events = feed(e, 600, 0, agent_speaking=True)
+    assert [v.kind for v in events] == ["backchannel"]
+    assert events[0].audio == b"" and events[0].speech_ms == 500
+
+
+def test_backchannel_stays_ignored_when_the_agent_finishes_during_the_pause(settings):
+    e = Endpointer(settings)
+    feed(e, 400, 1, agent_speaking=True)
+    feed(e, 200, 0, agent_speaking=True)
+    assert [v.kind for v in feed(e, 400, 0)] == ["backchannel"]
+
+
+def test_sustained_speech_over_the_agent_still_interrupts(settings):
+    e = Endpointer(settings)
+    events = feed(e, 700, 1, agent_speaking=True)
+    assert [v.kind for v in events] == ["speech_started", "interrupt"]
+    assert [v.kind for v in feed(e, 600, 0)] == ["utterance"]
+
+
+def test_answer_that_outlasts_the_agent_is_a_turn(settings):
+    # "हां जी" begun over the agent's last words is an answer once the agent has stopped.
+    e = Endpointer(settings)
+    assert [v.kind for v in feed(e, 300, 1, agent_speaking=True)] == ["speech_started"]
+    assert [v.kind for v in feed(e, 200, 1)] == ["interrupt"]
+    assert [v.kind for v in feed(e, 600, 0)] == ["utterance"]
+
+
+def test_backchannel_threshold_needs_contiguous_speech(settings):
+    e = Endpointer(settings)
+    feed(e, 600, 1, agent_speaking=True)
+    feed(e, 10, 0, agent_speaking=True)
+    assert not feed(e, 600, 1, agent_speaking=True)
+    assert [v.kind for v in feed(e, 100, 1, agent_speaking=True)] == ["interrupt"]
+
+
+@pytest.mark.parametrize("backchannel_ms", [150, 2500])
+def test_backchannel_threshold_must_sit_between_barge_in_and_two_seconds(settings, backchannel_ms):
+    settings.vad_backchannel_ms = backchannel_ms
+    assert "vad timing limits" in settings.missing()
+    settings.vad_backchannel_ms = 700
+    assert "vad timing limits" not in settings.missing()

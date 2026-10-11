@@ -5,7 +5,7 @@ A browser voice harness for a Hinglish real-estate voice agent. It proves the sp
 - Harness design, decisions, and known limits: [docs/specs/browser-voice-plane.md](docs/specs/browser-voice-plane.md)
 - Target product architecture and later milestones: [docs/specs/README.md](docs/specs/README.md)
 
-**Status:** fake mode and the local model servers (Gemma recognition, Qwen synthesis) are verified on this machine. The full live path through LiveKit Cloud and a hosted LLM has not been run yet; those commands are marked as unverified.
+**Status:** fake mode, the local model servers (Gemma recognition, Qwen synthesis), and a live browser call through LiveKit Cloud and Groq have been run on this machine. No latency benchmark has been recorded yet. The [policy plane](docs/specs/policy-plane.md) data model and checks exist, but are not yet connected to calls.
 
 ## Layout
 
@@ -18,9 +18,13 @@ src/voice_plane/   Python API, LiveKit worker, conversation engine, provider ada
   endpoint.py      Turn boundaries from Silero speech probabilities
   inputs.py        Microphone subscription across disconnects and reconnects
   speech.py        Sentence splitting and the speech-segment gate
+  observe.py       Opt-in per-call records: transcript, timings, tokens, machine load
+  calls.py         Call record review CLI (list, report, delete)
   tts_server.py    Local streaming Qwen3-TTS server (runs in .venv-models)
+src/policy_plane/  Tenant policy and project facts: schema, checks, price freshness, call brief
 src/browser/       TypeScript client (Vite)
-scripts/           run-asr and run-tts: start the local model servers
+projects/          Tenant policy, project facts, and source documents, per tenant and project
+scripts/           run-asr, run-tts and run-llm: start the local model servers
 voices/            Reference recordings for the TTS voice (git-ignored)
 tests/             pytest suite (no credentials or network needed)
 docs/specs/        Specifications
@@ -68,6 +72,12 @@ python3.11 -m venv .venv-models
 
 The TTS voice comes from your own reference recording: add `voices/<name>.wav` and `voices/<name>.txt` as described in [voices/README.md](voices/README.md), and set `QWEN_VOICE=<name>`. The Qwen3-TTS Base model has no preset voices, and it does not officially support Hindi, so a Hindi reference recording is what gives it Hinglish pronunciation.
 
+Because the model has no Hindi training, spoken text is prepared for it:
+
+- Replies and fixed lines are written in Devanagari; English words and brand names stay in Latin script, which the model reads well.
+- Before synthesis only, `voice_plane.pronounce` rewrites digits, rupee amounts, and percentages as Hindi number words (`3.5` → `साढ़े तीन`, `1,634` → `एक हज़ार छह सौ चौंतीस`) and acronyms such as BHK and RERA in Devanagari; tenants add place names under `pronunciations` in `tenant.yaml`. Transcripts keep the original text.
+- Fixed lines (the call opening for each greeting, clarifications) are rendered once and cached in `.cache/tts/` (git-ignored), so every call plays identical audio without synthesis delay. The worker pre-renders them at startup when the TTS server is running. The cache key includes the model, voice recording, and pronunciation, so a new recording re-renders automatically; delete `.cache/tts/` after changing TTS sampling flags.
+
 ## Configuration
 
 Copy `.env.example` to `.env` and fill it in. Settings are read from `.env` in the working directory or from environment variables. Never commit `.env`.
@@ -76,14 +86,17 @@ Copy `.env.example` to `.env` and fill it in. Settings are read from `.env` in t
 |---|---|
 | `VOICE_MODE` | `fake` (text turns, no credentials) or `live` (browser WebRTC) |
 | `PUBLIC_ORIGIN` | Exact origin the browser uses, e.g. `http://localhost:8000` or the tunnel's `https://…` URL; state-changing requests from other origins are rejected |
-| `DEMO_ACCESS_CODE` | Operator-issued code, at least 16 characters |
+| `DEMO_ACCESS_CODE` | Optional operator-issued code, at least 16 characters. Empty means open access: the page unlocks itself and anyone who can reach it may start a session |
 | `INTERNAL_SECRET` | Shared API/worker secret, at least 32 characters; identical in both processes |
 | `INTERNAL_API_URL` | Where the worker reaches the API (default `http://127.0.0.1:8000`) |
 | `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET` | LiveKit Cloud project (live) |
 | `GEMMA_URL`, `GEMMA_HEALTH_URL`, `GEMMA_MODEL` | Local Gemma recognition server from `scripts/run-asr` (live) |
-| `LLM_URL`, `LLM_HEALTH_URL`, `LLM_API_KEY`, `LLM_MODEL` | Hosted LLM (live) |
+| `LLM_URL`, `LLM_HEALTH_URL`, `LLM_API_KEY`, `LLM_MODEL` | Chat LLM: local `scripts/run-llm` (default) or any OpenAI-compatible endpoint (live) |
 | `QWEN_URL`, `QWEN_HEALTH_URL`, `QWEN_MODEL`, `QWEN_VOICE` | Local TTS server from `scripts/run-tts`, and a voice name from `voices/` (live) |
+| `PROJECT_DIR` | Optional project the agent answers about, such as `projects/ats-homekraft/grandstand` (live). Empty keeps the generic demo prompt |
 | `VAD_*` | Turn-boundary timings; see `.env.example` for defaults |
+| `TTS_PREBUFFER_MS` | Audio gathered before a reply sentence plays while the reply model is still writing (default 500, 0 disables). The LLM and TTS share the GPU; without it synthesis fell behind real time and words broke mid-way |
+| `CALL_RECORDS_DIR`, `CALL_RECORDS_DAYS` | Optional local call records for review, such as `.calls`, kept 7 days by default; empty disables them (see [Call records](#call-records)) |
 
 `GET /health` reports `missing_configuration` with the missing keys, or each component as `ready`, `unavailable`, `model_not_loaded`, or `model_not_found`. It never returns secrets.
 
@@ -99,7 +112,7 @@ npm run build
 .venv/bin/uvicorn voice_plane.api:app --host 127.0.0.1 --port 8000
 ```
 
-Open `http://localhost:8000`, enter the access code, press Unlock, then Start conversation, and type a turn. The API serves the built client from `dist/`.
+Open `http://localhost:8000`, enter the access code if one is configured and press Unlock, then Start conversation, and type a turn. The API serves the built client from `dist/`.
 
 ## Run in live mode
 
@@ -111,27 +124,48 @@ Each command runs in its own terminal from the repository root.
 scripts/run-asr
 ```
 
-2. Speech synthesis on port 8881 (verified). It loads and warms every voice before `/health` reports `"ok": true`.
+2. Speech synthesis on port 8881 (verified). It loads and warms every voice before `/health` reports `"ok": true`. Synthesis is deterministic by default (`--temperature 0 --top-k 0 --repetition-penalty 1.1`): with the library's random sampling, the same Hinglish sentence was misread differently per request.
 
 ```bash
 scripts/run-tts
 ```
 
-3. The API with `VOICE_MODE=live` in `.env`, as in fake mode (build the client first). `/health` should then show every component `ready` except `worker`.
+3. Chat LLM on port 8082 (streaming verified with a Hindi prompt and the full Grandstand brief: about 3.6 s to first token on the first turn, 0.35 s afterwards, about 30 chunks/s; the worker prefills the prompt at call start). Defaults to `mlx-community/gemma-4-e4b-it-4bit` with thinking disabled, which Gemma 4 needs for latency; the 12B Gemma 3 was about 17 s cold and 12 chunks/s on an M4 Air. Set `LLM_LOCAL_MODEL` to change it and keep `LLM_MODEL` in `.env` identical.
 
-4. The LiveKit worker (not yet verified):
+```bash
+scripts/run-llm
+```
+
+4. The API with `VOICE_MODE=live` in `.env`, as in fake mode (build the client first). `/health` should then show every component `ready` except `worker`.
+
+5. The LiveKit worker (not yet verified):
 
 ```bash
 .venv/bin/python -m voice_plane.worker start
 ```
 
-The worker refuses to start without valid live configuration. For a remote browser, expose the API over HTTPS with a Cloudflare Quick Tunnel (`cloudflared` is not bundled), then set `PUBLIC_ORIGIN` to the tunnel URL and restart the API:
+The worker refuses to start without valid live configuration, or when `PROJECT_DIR` is set and the project fails its checks. Each call reloads the project, so edits apply to the next call; a call whose project fails its checks is refused with an on-screen error. For a remote browser, expose the API over HTTPS with a Cloudflare Quick Tunnel (`cloudflared` is not bundled), then set `PUBLIC_ORIGIN` to the tunnel URL and restart the API:
 
 ```bash
 cloudflared tunnel --url http://127.0.0.1:8000
 ```
 
+With `PROJECT_DIR` set, the page shows one button per call type the project defines
+(`call_script.calls` in `tenant.yaml`): pick one before pressing Start, and the worker runs
+that call. The scripts and how to add a call type are in
+[docs/specs/call-script.md](docs/specs/call-script.md).
+
 Only one session can be active; a second Start returns "busy". Use a headset for acceptance runs; speaker playback relies on browser echo cancellation.
+
+## Project facts (verified)
+
+Each project lives in `projects/<tenant>/<project>/`: `project.yaml` holds the facts, and `sources/` holds the documents they cite. Tenant policy is `projects/<tenant>/tenant.yaml`. The format and rules are in [docs/specs/policy-plane.md](docs/specs/policy-plane.md). To check a project and print the brief a call would use:
+
+```bash
+.venv/bin/python -m policy_plane projects/ats-homekraft/grandstand
+```
+
+Pass `--today YYYY-MM-DD` to see how prices behave on another date; prices and offers stop being quoted 30 days after their effective date or last reconfirmation. Checks fail on price arithmetic, payment plans that do not sum to 100 %, carpet area larger than total area, citations of unknown or excluded sources, source files that do not match their checksums, and published versions without project manager approval.
 
 ## Checks (verified)
 
@@ -162,12 +196,34 @@ Open Diagnostics in the browser and use Export timing data to save `voice-timing
 | `endpointing_ms` | Worker | Trailing silence that closed the utterance |
 | `asr_ms` | Worker | Gemma transcription time |
 | `first_segment_ms` | Worker | LLM request to first complete sentence |
-| `first_tts_chunk_ms` | Worker | Sentence to first Qwen audio chunk |
+| `first_tts_chunk_ms` | Worker | Sentence to its first audio handed to playback (after the prebuffer, while the reply model is still writing) |
+| `playback_stall_ms` | Worker | Audio gaps inside a sentence: synthesis fell behind playback (with `count`) |
 | `speech_end_to_first_audio_ms` | Worker | Caller stopped speaking → first frame handed to LiveKit |
 | `audible_response_ms` | Browser | Caller stopped speaking → assistant audible in the browser |
 | `audible_stop_after_interrupt_ms` | Browser | Barge-in detected → assistant audio stops in the browser (target p95 ≤ 300 ms) |
 
 Browser metrics convert worker timestamps with a clock offset estimated from heartbeat round trips; each carries `clock_uncertainty_ms`. Speech end is estimated from audio duration and excludes VAD inference lag, so latencies read slightly low. Measurements pause while the tab is in the background. The audibility threshold (RMS 0.01) and 300 ms silence hangover in `src/browser/main.ts` should be checked against real Qwen audio. Interruption events carry `prior_state`; only `speaking` is a real barge-in.
+
+## Call records
+
+With `CALL_RECORDS_DIR` set (for example `.calls`), the worker writes one JSON-lines file per call, named `<date>-<time>-<session prefix>.jsonl`:
+
+- Every engine event sent to the browser: transcripts, sentences spoken, stage timings, interruptions, errors
+- Token use per LLM reply and transcription: prompt, cached, and reply tokens, prefill time, generation speed, and context used (local mlx servers also report the context limit and prompt-cache hits)
+- Machine load every 2 s: CPU, available memory, swap used and swapped in, and macOS memory pressure; per process (model servers found by port, and the worker) CPU, memory footprint, and page-ins. Footprint, not resident size, shows an MLX model's memory; page-ins during a call mean weights were read back from disk or swap
+- How the call ended (`script_complete`, `room_disconnected`, `browser_absent`, `api_heartbeat_failed`, `microphone_stream_failed`, `worker_exit`)
+
+Review them with:
+
+```bash
+.venv/bin/python -m voice_plane.calls
+```
+
+```bash
+.venv/bin/python -m voice_plane.calls report
+```
+
+`report` takes a record name or any unique part of it and defaults to the latest call; `delete NAME` or `delete --all` removes records. Records contain caller speech as text: the files are readable only by their owner, are never written to logs, and are deleted after `CALL_RECORDS_DAYS`. Browser-measured metrics (`audible_*`) are not in the record; export them from Diagnostics.
 
 ## Demo and benchmark procedure
 
@@ -195,4 +251,4 @@ Record p50/p95 for every metric above, and the results, in a benchmark report un
 
 ## Privacy
 
-Raw audio and transcripts are kept in memory only and are not written to routine logs. Audio passes through LiveKit Cloud and transcript text reaches the hosted LLM; use synthetic or consented speech only.
+Raw audio and transcripts are kept in memory only and are not written to routine logs. Opt-in call records (`CALL_RECORDS_DIR`) store transcripts locally for review, owner-only, and delete them after `CALL_RECORDS_DAYS`. Audio passes through LiveKit Cloud and transcript text reaches the hosted LLM; use synthetic or consented speech only.

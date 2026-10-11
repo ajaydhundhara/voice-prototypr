@@ -69,13 +69,43 @@ async def test_hosted_llm_sse_tokens_and_request(settings):
 
     async def handler(request):
         payload = json.loads(request.content)
-        assert payload["stream"] is True and payload["max_tokens"] == 240
+        assert payload["stream"] is True and payload["max_tokens"] == 400
         return httpx.Response(
             200, text='data: {"choices":[{"delta":{"content":"Hello."}}]}\n\ndata: [DONE]\n'
         )
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         assert [t async for t in HostedLLM(settings, client).stream([])] == ["Hello."]
+
+
+async def test_hosted_llm_sends_project_instructions_as_system_prompt(settings):
+    settings.llm_url = "https://test/chat"
+    sent = []
+
+    async def handler(request):
+        sent.append(json.loads(request.content)["messages"])
+        return httpx.Response(
+            200, text='data: {"choices":[{"delta":{"content":"Ji."}}]}\n\ndata: [DONE]\n'
+        )
+
+    history = [{"role": "user", "content": "Price kya hai?"}]
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        [t async for t in HostedLLM(settings, client, "PROJECT BRIEF").stream(history)]
+    assert sent == [[{"role": "system", "content": "PROJECT BRIEF"}, *history]]
+
+
+async def test_llm_warm_sends_the_system_prompt_with_one_token_and_ignores_failures(settings):
+    settings.llm_url = "https://test/chat"
+    sent = []
+
+    async def handler(request):
+        sent.append(json.loads(request.content))
+        return httpx.Response(500)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        await HostedLLM(settings, client, "PROJECT BRIEF").warm()
+    assert sent[0]["max_tokens"] == 1
+    assert sent[0]["messages"][0] == {"role": "system", "content": "PROJECT BRIEF"}
 
 
 @pytest.mark.parametrize(
@@ -205,3 +235,142 @@ async def test_qwen_finished_failure_fails_one_request_without_poisoning(setting
         assert not tts.poisoned
         assert [chunk async for chunk in tts.stream("second")]
         await tts.close()
+
+
+async def test_asr_and_tts_warm_ups_ignore_failures_and_leave_tts_usable(settings):
+    settings.gemma_url = "http://test/asr"
+    settings.qwen_url = "http://test/tts"
+    paths = []
+
+    async def handler(request):
+        paths.append(request.url.path)
+        return httpx.Response(500)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        await Gemma(settings, client).warm()
+        tts = Qwen(settings, client)
+        await tts.warm()
+    assert paths == ["/asr", "/tts"]
+    assert not tts.poisoned
+
+
+async def test_llm_reports_token_usage_only_when_asked(settings):
+    settings.llm_url = "https://test/chat"
+    sent = []
+    body = (
+        'data: {"choices":[{"delta":{"content":"जी।"},"finish_reason":"stop"}]}\n'
+        'data: {"choices":[],"usage":{"prompt_tokens":2950,"completion_tokens":3,'
+        '"prompt_tokens_details":{"cached_tokens":2880}},"timings":{"prompt_ms":40.5,'
+        '"predicted_per_second":25.0,"peak_memory":6.5}}\n'
+        "data: [DONE]\n"
+    )
+
+    async def handler(request):
+        sent.append(json.loads(request.content))
+        return httpx.Response(200, text=body)
+
+    usage = []
+    history = [{"role": "user", "content": "हां जी"}]
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        assert [t async for t in HostedLLM(settings, client).stream(history)] == ["जी।"]
+        llm = HostedLLM(settings, client, on_usage=usage.append)
+        assert [t async for t in llm.stream(history)] == ["जी।"]
+    assert "stream_options" not in sent[0]
+    assert sent[1]["stream_options"] == {"include_usage": True}
+    assert usage == [
+        {
+            "purpose": "reply",
+            "request": 1,
+            "messages": 2,
+            "prompt_tokens": 2950,
+            "cached_tokens": 2880,
+            "completion_tokens": 3,
+            "prompt_ms": 40.5,
+            "tokens_per_s": 25.0,
+            "peak_memory_gb": 6.5,
+        }
+    ]
+
+
+async def test_asr_reports_audio_length_and_tokens(settings):
+    settings.gemma_url = "http://test/asr"
+
+    async def handler(request):
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": "हां जी"}}],
+                "usage": {"prompt_tokens": 115, "completion_tokens": 8},
+            },
+        )
+
+    usage = []
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        await Gemma(settings, client, on_usage=usage.append).transcribe(b"\x00\x00" * 16000)
+    assert usage == [
+        {"purpose": "asr", "audio_ms": 1000.0, "prompt_tokens": 115, "completion_tokens": 8}
+    ]
+
+
+async def test_reply_closed_before_usage_is_recorded_then_counted_from_the_local_server(settings):
+    settings.llm_url = "http://127.0.0.1:8081/v1/chat/completions"
+    sent = []
+    body = "".join(
+        f'data: {{"choices":[{{"delta":{{"content":"{part}"}}}}]}}\n'
+        for part in ("पहला वाक्य। ", "दूसरा वाक्य। ", "तीसरा वाक्य।")
+    )
+
+    async def handler(request):
+        payload = json.loads(request.content)
+        sent.append(payload)
+        if payload.get("stream"):
+            return httpx.Response(200, text=body)
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": "x"}}],
+                "usage": {
+                    "prompt_tokens": 2900,
+                    "completion_tokens": 1,
+                    "prompt_tokens_details": {"cached_tokens": 2884},
+                },
+            },
+        )
+
+    usage = []
+    history = [{"role": "user", "content": "बताइए"}]
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        llm = HostedLLM(settings, client, "BRIEF", on_usage=usage.append)
+        stream = llm.stream(history)
+        assert await anext(stream) == "पहला वाक्य। "
+        await stream.aclose()  # the speech gate stops reading at its sentence limit
+        await asyncio.gather(*llm.tasks)
+    assert sent[1]["max_tokens"] == 1 and sent[1]["messages"] == sent[0]["messages"]
+    assert usage == [
+        {
+            "purpose": "reply",
+            "request": 1,
+            "messages": 2,
+            "stream": "closed_early",
+            "streamed_chars": len("पहला वाक्य। "),
+        },
+        {"purpose": "prompt_count", "request": 1, "prompt_tokens": 2900, "cached_tokens": 2884},
+    ]
+
+
+async def test_closed_reply_is_not_recounted_on_a_hosted_provider(settings):
+    settings.llm_url = "https://api.example.com/v1/chat/completions"
+    calls = []
+
+    async def handler(request):
+        calls.append(request)
+        return httpx.Response(200, text='data: {"choices":[{"delta":{"content":"जी। "}}]}\n')
+
+    usage = []
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        llm = HostedLLM(settings, client, on_usage=usage.append)
+        stream = llm.stream([{"role": "user", "content": "x"}])
+        await anext(stream)
+        await stream.aclose()
+    assert len(calls) == 1 and not llm.tasks
+    assert usage[0]["stream"] == "closed_early"

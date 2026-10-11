@@ -20,6 +20,8 @@ class Reservation:
     events: list[dict] = field(default_factory=list)
     engine: object = None
     ending: bool = False
+    # Which call type the operator selected; the worker reads it from the dispatch metadata.
+    call: str = ""
 
 
 class Sessions:
@@ -64,7 +66,7 @@ class LiveRooms:
             api.CreateAgentDispatchRequest(
                 agent_name="voice-plane",
                 room=room,
-                metadata=session.id,
+                metadata=session.id + (f":{session.call}" if session.call else ""),
             )
         )
         token = (

@@ -17,7 +17,7 @@
         through LiveKit Cloud and transcript text goes to the configured
         language model. This harness keeps conversation in memory only.
       </section>
-      <form id="access-form">
+      <form id="access-form" hidden>
         <label for="code">Demo access code</label>
         <div class="row">
           <input
@@ -38,6 +38,13 @@
           <span id="listening">Microphone off</span
           ><span id="response">Idle</span>
         </div>
+        <div
+          class="calls"
+          id="calls"
+          role="group"
+          aria-label="Call type"
+          hidden
+        ></div>
         <div class="controls">
           <button id="start" disabled>Start conversation</button
           ><button id="mute" class="secondary" disabled>Mute</button

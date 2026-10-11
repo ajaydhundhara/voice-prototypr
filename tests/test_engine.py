@@ -4,8 +4,8 @@ import time
 import pytest
 
 from voice_plane.adapters import FakeASR, FakeLLM, FakeTTS
-from voice_plane.contracts import PCM, Transcript
-from voice_plane.engine import Engine
+from voice_plane.contracts import PCM, ScriptEnd, Transcript
+from voice_plane.engine import HISTORY_KEPT, HISTORY_MESSAGES, Engine
 from voice_plane.speech import HarnessValidator
 
 
@@ -47,12 +47,14 @@ def setup(asr=None, llm=None, tts=None, validator=None):
     return engine, playback, events
 
 
-async def test_fake_audio_conversation_is_ordered_and_keeps_six_exchanges():
+async def test_fake_audio_conversation_is_ordered_and_keeps_its_history():
     engine, playback, events = setup()
     for _ in range(8):
         await engine.submit(audio=b"\x00\x00")
         await engine.task
-    assert len(engine.history) == 12
+    # Eight exchanges are well inside the window, so nothing was trimmed and every request
+    # extended the one before it, which is what keeps the server's prompt cache warm.
+    assert len(engine.history) == 16
     assert len(playback.frames) == 20
     assert [e["sequence"] for e in events] == list(range(1, len(events) + 1))
     assert all(
@@ -61,6 +63,22 @@ async def test_fake_audio_conversation_is_ordered_and_keeps_six_exchanges():
     assert len([e for e in events if e["type"] == "transcript" and e["role"] == "user"]) == 8
     await engine.close()
     assert not engine.history and not playback.frames
+
+
+async def test_history_is_trimmed_in_one_block_so_the_prompt_cache_survives():
+    """Trimming changes the prompt prefix, and the server only reuses a prefix the next
+    request extends: a trim costs a full prefill, so it must be rare, not once per turn."""
+    engine, _, _ = setup()
+    lengths = []
+    for _ in range(40):
+        await engine.submit(audio=b"\x00\x00")
+        await engine.task
+        lengths.append(len(engine.history))
+    assert max(lengths) <= HISTORY_MESSAGES + 2
+    # The history shrinks once in forty turns, not on every turn past the window.
+    trims = [after for before, after in zip(lengths, lengths[1:], strict=False) if after < before]
+    assert len(trims) == 1 and trims[0] == HISTORY_KEPT
+    await engine.close()
 
 
 async def test_first_sentence_is_synthesized_before_model_finishes():
@@ -307,3 +325,227 @@ async def test_only_segments_that_began_playing_are_recorded_as_said():
     assistant = [e for e in events if e["type"] == "transcript" and e["role"] == "assistant"]
     assert assistant[-1]["text"] == "Namaste, main AI assistant hoon."
     await engine.close()
+
+
+async def test_pronunciation_applies_to_synthesis_only_and_fixed_lines_use_phrases():
+    spoken, fixed = [], []
+
+    class RecordingTTS:
+        def __init__(self, sink):
+            self.sink = sink
+
+        async def stream(self, text):
+            self.sink.append(text)
+            yield PCM(b"\x00\x00" * 480, 24000)
+
+    class PriceLLM:
+        async def stream(self, history):
+            yield "3.5 BHK ka price 3 crore hai."
+
+    events = []
+
+    async def emit(event):
+        events.append(event)
+
+    engine = Engine(
+        "session",
+        FakeASR(),
+        PriceLLM(),
+        RecordingTTS(spoken),
+        HarnessValidator(),
+        Playback(),
+        emit,
+        pronounce=lambda text: text.replace("3.5", "साढ़े तीन"),
+        phrases=RecordingTTS(fixed),
+    )
+    await engine.say("नमस्ते। आप हिंदी या इंग्लिश में बात कर सकते हैं।")
+    await engine.task
+    await engine.submit(text="price?")
+    await engine.task
+    assert fixed == ["नमस्ते।", "आप हिंदी या इंग्लिश में बात कर सकते हैं।"]
+    assert spoken == ["साढ़े तीन BHK ka price 3 crore hai."]
+    reply = [e["text"] for e in events if e["type"] == "transcript" and e["role"] == "assistant"]
+    assert reply == ["3.5 BHK ka price 3 crore hai."]  # the transcript keeps the original
+
+
+async def test_script_end_line_finishes_the_call_and_requests_its_action():
+    closing = "मैं आपको ब्रोशर भेज रही हूं। सेल्स टीम जल्द संपर्क करेगी।"
+    end = ScriptEnd(closing, "BROCHURE_SENT", "send_brochure")
+    ended, events = [], []
+
+    class Replies:
+        def __init__(self, text):
+            self.text = text
+
+        async def stream(self, history):
+            yield self.text
+
+    async def emit(event):
+        events.append(event)
+
+    def engine(text):
+        return Engine(
+            "session",
+            FakeASR(),
+            Replies(text),
+            FakeTTS(),
+            HarnessValidator(),
+            Playback(),
+            emit,
+            ends=(end,),
+            on_end=lambda: ended.append(text),
+        )
+
+    answer = engine("इसमें साढ़े तीन BHK हैं। और कोई सवाल?")
+    await answer.submit(text="kaun se flats hain")
+    await answer.task
+    assert not ended
+    # The reply model's punctuation and spacing may differ from the script.
+    finished = engine("मैं आपको ब्रोशर भेज रही हूं। सेल्स टीम  जल्द संपर्क करेगी!")
+    await finished.submit(text="bas itna hi")
+    await finished.task
+    assert len(ended) == 1
+    assert [e["action"] for e in events if e["type"] == "action_requested"] == ["send_brochure"]
+    assert [e["outcome"] for e in events if e["type"] == "call_ended"] == ["BROCHURE_SENT"]
+
+
+async def test_a_scripted_line_is_spoken_in_the_operators_wording_from_the_cache():
+    """The reply model reproduces a script line loosely; the caller hears the script."""
+    line = "शुक्रिया। Grandstand एक planned project है।"
+    spoken, cached = [], []
+
+    class Replies:
+        async def stream(self, history):
+            yield "शुक्रिया।  Grandstand एक planned project है!"
+
+    class Phrases:
+        async def stream(self, text):
+            cached.append(text)
+            yield PCM(b"\x00\x00", 24000)
+
+    class Recording(FakeTTS):
+        async def stream(self, text):
+            spoken.append(text)
+            async for chunk in super().stream(text):
+                yield chunk
+
+    async def emit(event):
+        pass
+
+    engine = Engine(
+        "session",
+        FakeASR(),
+        Replies(),
+        Recording(),
+        HarnessValidator(),
+        Playback(),
+        emit,
+        phrases=Phrases(),
+        script_lines=(line,),
+    )
+    await engine.submit(text="haan boliye")
+    await engine.task
+    # Both sentences came from the cache in the operator's wording, and the TTS was never used.
+    assert cached == ["शुक्रिया।", "Grandstand एक planned project है।"]
+    assert spoken == []
+
+
+async def test_opening_is_the_first_assistant_turn_the_reply_model_sees():
+    seen = []
+
+    class RecordingLLM:
+        async def stream(self, history):
+            seen.append(list(history))
+            yield "जी बिल्कुल।"
+
+    engine, _, _ = setup(llm=RecordingLLM())
+    await engine.open("नमस्ते जी, मैं प्रिया बोल रही हूं।")
+    await engine.task
+    await engine.submit(text="हां जी बताइए")
+    await engine.task
+    assert seen[0] == [
+        {"role": "assistant", "content": "नमस्ते जी, मैं प्रिया बोल रही हूं।"},
+        {"role": "user", "content": "हां जी बताइए"},
+    ]
+
+
+def chunk(seconds: float) -> PCM:
+    return PCM(b"\x00\x00" * int(24000 * seconds), 24000)
+
+
+async def test_first_sentence_is_held_until_its_prebuffer_is_ready_while_the_model_writes():
+    release, model_done = asyncio.Event(), asyncio.Event()
+    produced = asyncio.Queue()
+
+    class SlowTTS:
+        async def stream(self, text):
+            for _ in range(5):
+                await release.wait()
+                release.clear()
+                await produced.put(None)
+                yield chunk(0.1)
+
+    class WritingLLM:
+        async def stream(self, history):
+            yield "पहला वाक्य। "
+            await model_done.wait()
+            yield "दूसरा वाक्य।"
+
+    engine, playback, events = setup(llm=WritingLLM(), tts=SlowTTS())
+    engine.prebuffer_s = 0.25
+    await engine.submit(text="बताइए")
+    for count in (1, 2):
+        release.set()
+        await produced.get()
+        await asyncio.sleep(0)
+        assert playback.frames == [], f"played after {count} of 3 buffered chunks"
+    release.set()
+    await produced.get()
+    for _ in range(20):
+        await asyncio.sleep(0)
+    assert len(playback.frames) == 3
+    assert [e["state"] for e in events if e["type"] == "response_state"][-1] == "speaking"
+    await engine.close()
+
+
+async def test_prebuffer_applies_only_while_the_reply_model_is_still_writing():
+    engine, _, _ = setup(llm=FakeLLM())
+    engine.prebuffer_s = 0.5
+    seen = []
+    speak = engine._speak
+
+    async def spy(generation, text, on_audio=None, fixed=False, prebuffer_s=0.0):
+        seen.append(prebuffer_s)
+        await speak(generation, text, on_audio, fixed, prebuffer_s)
+
+    engine._speak = spy
+    await engine.submit(text="बताइए")
+    await engine.task
+    # FakeLLM has finished both sentences once the second one is spoken.
+    assert seen[0] == 0.5 and seen[-1] == 0.0
+
+
+async def test_a_sentence_shorter_than_the_prebuffer_still_plays_in_full():
+    class ShortTTS:
+        async def stream(self, text):
+            yield chunk(0.1)
+            yield chunk(0.1)
+
+    engine, playback, events = setup(tts=ShortTTS())
+    await engine._speak(engine.generation, "जी।", prebuffer_s=1.0)
+    assert len(playback.frames) == 2
+    assert any(e.get("name") == "first_tts_chunk_ms" for e in events)
+
+
+async def test_audio_arriving_after_playback_ran_dry_is_recorded_as_a_stall():
+    class StallingTTS:
+        async def stream(self, text):
+            yield chunk(0.01)
+            await asyncio.sleep(0.12)  # the next audio arrives about 110 ms after the last ran out
+            yield chunk(0.01)
+
+    engine, _, events = setup(tts=StallingTTS())
+    await engine._speak(engine.generation, "जी।")
+    stall = [e for e in events if e.get("name") == "playback_stall_ms"]
+    assert len(stall) == 1 and stall[0]["count"] == 1
+    assert 80 <= stall[0]["value"] <= 300

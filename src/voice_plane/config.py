@@ -24,16 +24,30 @@ class Settings(BaseSettings):
     qwen_health_url: str = ""
     qwen_model: str = ""
     qwen_voice: str = ""
+    # Optional projects/<tenant>/<project> directory; empty keeps the generic demo prompt.
+    project_dir: str = ""
     vad_pre_roll_ms: int = 300
     vad_min_speech_ms: int = 150
     vad_silence_ms: int = 600
     vad_max_utterance_ms: int = 30000
     vad_barge_in_ms: int = 200
+    # While the agent speaks, contiguous caller speech needed to interrupt it; shorter speech
+    # that ends while the agent is still speaking is a backchannel and is ignored.
+    vad_backchannel_ms: int = 700
+    # Audio gathered before a reply sentence plays while the reply model is still writing; both
+    # share the GPU, and without it synthesis fell behind real time and playback broke mid-word.
+    tts_prebuffer_ms: int = 500
+    # Local per-call records (transcript, timings, tokens, machine load) for review; empty
+    # disables them. They hold caller speech as text, so they are pruned after the retention
+    # period and never written to logs.
+    call_records_dir: str = ""
+    call_records_days: int = 7
 
     def missing(self) -> list[str]:
         missing = []
-        if len(self.demo_access_code) < 16:
-            missing.append("demo_access_code (minimum 16 characters)")
+        # Empty means open access: anyone who can reach the page may start a session.
+        if self.demo_access_code and len(self.demo_access_code) < 16:
+            missing.append("demo_access_code (minimum 16 characters, or empty for open access)")
         if len(self.internal_secret) < 32:
             missing.append("internal_secret (minimum 32 characters)")
         if self.voice_mode not in {"fake", "live"}:
@@ -46,10 +60,15 @@ class Settings(BaseSettings):
         if not (
             0 <= self.vad_pre_roll_ms <= 1000
             and 0 < self.vad_min_speech_ms <= self.vad_barge_in_ms <= 1000
+            and self.vad_barge_in_ms <= self.vad_backchannel_ms <= 2000
             and 100 <= self.vad_silence_ms <= 2000
             and 1000 <= self.vad_max_utterance_ms <= 60000
         ):
             missing.append("vad timing limits")
+        if not 0 <= self.tts_prebuffer_ms <= 2000:
+            missing.append("tts_prebuffer_ms (0 to 2000)")
+        if not 1 <= self.call_records_days <= 90:
+            missing.append("call_records_days (1 to 90)")
         if self.voice_mode == "live":
             for key in (
                 "livekit_url",

@@ -11,6 +11,9 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from policy_plane.loader import PolicyError, load_project
+from policy_plane.script import call_choices
+
 from .adapters import FakeASR, FakeLLM, FakeTTS
 from .config import Settings
 from .control import LiveRooms, Sessions
@@ -25,6 +28,11 @@ ACCESS_GLOBAL = 100
 
 class Access(BaseModel):
     code: str = Field(max_length=256)
+
+
+class StartSession(BaseModel):
+    # A call type id from GET /voice/calls; empty or unknown falls back to the default.
+    call: str = Field(default="", max_length=64, pattern=r"^[a-z0-9-]*$")
 
 
 class TextTurn(BaseModel):
@@ -170,8 +178,14 @@ def create_app(settings: Settings | None = None, rooms=None) -> FastAPI:
     @app.get("/health")
     async def health():
         missing = s.missing()
+        access = "code" if s.demo_access_code else "open"
         if missing:
-            return {"status": "missing_configuration", "missing": missing, "mode": s.voice_mode}
+            return {
+                "status": "missing_configuration",
+                "missing": missing,
+                "mode": s.voice_mode,
+                "access": access,
+            }
         now = time.monotonic()
         if now - health_cache["at"] > 5:
             health_cache.update(at=now, value=await dependencies(s, client))
@@ -185,6 +199,7 @@ def create_app(settings: Settings | None = None, rooms=None) -> FastAPI:
             "status": "ready" if ready else "unavailable",
             "components": components,
             "mode": s.voice_mode,
+            "access": access,
         }
 
     @app.post("/voice/access")
@@ -200,7 +215,9 @@ def create_app(settings: Settings | None = None, rooms=None) -> FastAPI:
         if len(mine) >= ACCESS_PER_CLIENT or sum(map(len, attempts.values())) >= ACCESS_GLOBAL:
             raise HTTPException(429, "try_again_later")
         mine.append(now)
-        if len(s.demo_access_code) < 16 or not hmac.compare_digest(body.code, s.demo_access_code):
+        # Open access (no code configured) still issues the cookie identifying the session owner.
+        code = s.demo_access_code
+        if code and (len(code) < 16 or not hmac.compare_digest(body.code, code)):
             raise HTTPException(401, "invalid_access_code")
         token = secrets.token_urlsafe(32)
         identities[token] = now + 3600
@@ -215,8 +232,20 @@ def create_app(settings: Settings | None = None, rooms=None) -> FastAPI:
         )
         return {"ok": True}
 
+    @app.get("/voice/calls")
+    async def calls():
+        """The call types the project defines, for the operator's selector. Empty without a
+        project: the generic demo has one unnamed call."""
+        if not s.project_dir:
+            return {"calls": []}
+        try:
+            tenant, _ = load_project(Path(s.project_dir))
+        except (OSError, PolicyError):
+            return {"calls": []}
+        return {"calls": call_choices(tenant)}
+
     @app.post("/voice/sessions", status_code=201)
-    async def start(request: Request):
+    async def start(request: Request, body: StartSession | None = None):
         identity = owner(request)
         if (await health())["status"] != "ready":
             raise HTTPException(503, "dependencies_not_ready")
@@ -224,8 +253,9 @@ def create_app(settings: Settings | None = None, rooms=None) -> FastAPI:
             r = await sessions.reserve(identity)
         except RuntimeError as exc:
             raise HTTPException(409, "busy") from exc
+        r.call = (body.call if body else "") or ""
         try:
-            result = {"id": r.id, "mode": s.voice_mode}
+            result = {"id": r.id, "mode": s.voice_mode, "call": r.call}
             if s.voice_mode == "live":
                 if not media:
                     raise RuntimeError("media_unavailable")

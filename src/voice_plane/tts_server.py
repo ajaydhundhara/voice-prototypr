@@ -43,11 +43,17 @@ def pcm16(audio) -> bytes:
     return (samples * 32767).astype("<i2").tobytes()
 
 
+# Deterministic decoding: without Hindi training, sampling at the library default (0.9) made the
+# same Hinglish sentence come out differently per request, sometimes spelled or misread.
+SAMPLING = {"temperature": 0.0, "top_k": 0, "repetition_penalty": 1.1}
+
+
 class MlxQwen:
     """Owns the model on a single thread; MLX calls are never made concurrently."""
 
-    def __init__(self, model_name: str, voices: Path):
+    def __init__(self, model_name: str, voices: Path, sampling: dict | None = None):
         self.model_name, self.voices_dir = model_name, voices
+        self.sampling = SAMPLING if sampling is None else sampling
         self.thread = ThreadPoolExecutor(max_workers=1, thread_name_prefix="qwen-tts")
         self.model = None
         self.sample_rate = 24000
@@ -75,7 +81,7 @@ class MlxQwen:
                 f"No voices for {kind} model: add <name>.wav and <name>.txt to {self.voices_dir}"
             )
         for voice in self.voices:
-            for _ in self.generate("Namaste.", voice, 0.5):
+            for _ in self.generate("नमस्ते।", voice, 0.5):
                 pass
         self.ready = True
 
@@ -86,6 +92,7 @@ class MlxQwen:
             stream=True,
             streaming_interval=interval,
             split_pattern="",
+            **self.sampling,
             **self.voices[voice],
         ):
             yield pcm16(result.audio)
@@ -163,11 +170,21 @@ def main():
     parser.add_argument("--port", type=int, default=8881)
     parser.add_argument("--model", default="mlx-community/Qwen3-TTS-12Hz-0.6B-Base-8bit")
     parser.add_argument("--voices", type=Path, default=Path("voices"))
+    parser.add_argument("--temperature", type=float, default=SAMPLING["temperature"])
+    parser.add_argument("--top-k", type=int, default=SAMPLING["top_k"])
+    parser.add_argument("--repetition-penalty", type=float, default=SAMPLING["repetition_penalty"])
     args = parser.parse_args()
+    sampling = {
+        "temperature": args.temperature,
+        "top_k": args.top_k,
+        "repetition_penalty": args.repetition_penalty,
+    }
     import uvicorn
 
     logging.basicConfig(level=logging.INFO)
-    uvicorn.run(create_app(MlxQwen(args.model, args.voices)), host=args.host, port=args.port)
+    uvicorn.run(
+        create_app(MlxQwen(args.model, args.voices, sampling)), host=args.host, port=args.port
+    )
 
 
 if __name__ == "__main__":

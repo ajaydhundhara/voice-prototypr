@@ -1,11 +1,14 @@
 import asyncio
 import time
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 import httpx
 
 from voice_plane.api import create_app
 from voice_plane.control import Sessions
+
+TENANT_DIR = Path(__file__).resolve().parents[1] / "projects/ats-homekraft"
 
 
 @asynccontextmanager
@@ -84,7 +87,7 @@ async def test_health_distinguishes_missing_and_fake(settings):
             transport=httpx.ASGITransport(app=app), base_url="http://test"
         ) as client:
             assert (await client.get("/health")).json()["status"] == "ready"
-            settings.demo_access_code = ""
+            settings.demo_access_code = "too-short"
             result = (await client.get("/health")).json()
             assert result["status"] == "missing_configuration"
             assert "internal_secret" not in str(result)
@@ -183,3 +186,56 @@ async def test_live_health_accepts_reference_qwen_lora_model_name(settings):
         }
         bodies["qwen"]["loaded_models"] = []
         assert (await dependencies(settings, client))["qwen"] == "model_not_loaded"
+
+
+async def test_open_access_without_code_still_identifies_session_owner(settings):
+    settings.demo_access_code = ""
+    app = create_app(settings)
+    async with app.router.lifespan_context(app):
+        health = (
+            await httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://localhost:8000"
+            ).get("/health")
+        ).json()
+        assert health["status"] == "ready" and health["access"] == "open"
+        async with authenticated(app, settings) as client, authenticated(app, settings) as other:
+            sid = (await client.post("/voice/sessions")).json()["id"]
+            assert (await other.post("/voice/sessions")).status_code == 409
+            assert (await other.delete(f"/voice/sessions/{sid}")).status_code == 404
+            assert (await client.delete(f"/voice/sessions/{sid}")).status_code == 204
+
+
+async def test_configured_code_rejects_empty_code(settings):
+    app = create_app(settings)
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://localhost:8000",
+            headers={"origin": settings.public_origin},
+        ) as client:
+            assert (await client.get("/health")).json()["access"] == "code"
+            assert (await client.post("/voice/access", json={"code": ""})).status_code == 401
+
+
+async def test_the_selector_lists_the_projects_calls_and_the_choice_reaches_dispatch(settings):
+    """The operator picks a call type; the API records it for the worker's dispatch."""
+    app = create_app(settings)
+    async with app.router.lifespan_context(app):
+        async with authenticated(app, settings) as client:
+            # Without a project there is nothing to choose between.
+            assert (await client.get("/voice/calls")).json() == {"calls": []}
+        settings.project_dir = str(TENANT_DIR / "grandstand")
+        async with authenticated(app, settings) as client:
+            calls = (await client.get("/voice/calls")).json()["calls"]
+            assert [c["id"] for c in calls] == ["intro", "follow-up"]
+            assert calls[1]["label"] == "Brochure follow-up and site visit"
+            created = (await client.post("/voice/sessions", json={"call": "follow-up"})).json()
+            assert created["call"] == "follow-up"
+            assert app.state.sessions.current.call == "follow-up"
+            await client.delete(f"/voice/sessions/{created['id']}")
+            # No selection keeps the default, and a malformed one is refused outright.
+            plain = (await client.post("/voice/sessions")).json()
+            assert plain["call"] == ""
+            await client.delete(f"/voice/sessions/{plain['id']}")
+            refused = await client.post("/voice/sessions", json={"call": "Bad Call"})
+            assert refused.status_code == 422

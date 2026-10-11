@@ -139,6 +139,8 @@ const messages: Record<string, string> = {
     "Speech output is unavailable. Check Qwen and restart the worker.",
   utterance_too_long:
     "Please pause and try a shorter utterance (under 30 seconds).",
+  project_unavailable:
+    "The project information failed its checks. Ask the operator to fix it, then start again.",
   cleanup_pending:
     "Microphone stopped. Cloud cleanup is pending; capacity stays reserved until cleanup succeeds.",
 };
@@ -208,6 +210,15 @@ function receive(event: any) {
       el("transcripts").firstChild?.remove();
   } else if (event.type === "response_state") {
     el("response").textContent = event.state;
+  } else if (event.type === "call_ended") {
+    // The agent finished its script; let the last words reach the speaker before hanging up.
+    el("response").textContent = event.outcome
+      ? `call ended: ${event.outcome}`
+      : "call ended";
+    setTimeout(() => void stop(), 1500);
+  } else if (event.type === "action_requested") {
+    // Nothing is wired to these yet, so the review log is the only record that one is owed.
+    diagnostic({ type: event.type, action: event.action, turn: event.turn });
   } else if (event.type === "listening_state") {
     if (!mic?.isMuted) el("listening").textContent = event.state;
   } else if (event.type === "error") {
@@ -318,6 +329,7 @@ async function stop() {
   }
   ending = false;
   start.disabled = !enabled || starting;
+  renderCalls();
 }
 access.addEventListener("submit", async (event) => {
   event.preventDefault();
@@ -339,6 +351,7 @@ start.addEventListener("click", async () => {
   starting = true;
   start.disabled = true;
   end.disabled = false;
+  renderCalls();
   error("");
   const attempt = ++epoch;
   pending = new AbortController();
@@ -347,10 +360,11 @@ start.addEventListener("click", async () => {
   try {
     lastSequence = generation = 0;
     metrics = [];
+    if (openAccess) await unlockOpenAccess(pending.signal);
     const created = await api(
       "/voice/sessions",
       "POST",
-      undefined,
+      { call: callType },
       pending.signal,
     );
     if (attempt !== epoch) return;
@@ -517,11 +531,58 @@ window.addEventListener("pagehide", () => {
     });
   void room?.disconnect(true);
 });
+// The operator picks which call the agent runs; the id goes to the API, which passes it to
+// the worker. An empty id means the project's default call.
+let callType = "";
+let callChoices: { id: string; label: string }[] = [];
+function renderCalls() {
+  const holder = el("calls");
+  holder.hidden = callChoices.length < 2;
+  for (const button of Array.from(
+    holder.querySelectorAll<HTMLButtonElement>("button"),
+  )) {
+    const chosen = button.dataset.call === callType;
+    button.setAttribute("aria-pressed", chosen ? "true" : "false");
+    button.disabled = starting || !!session;
+  }
+}
+async function loadCalls() {
+  const { calls } = await api("/voice/calls");
+  callChoices = calls ?? [];
+  callType = callChoices[0]?.id ?? "";
+  const holder = el("calls");
+  holder.textContent = "";
+  for (const choice of callChoices) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = choice.label;
+    button.dataset.call = choice.id;
+    button.addEventListener("click", () => {
+      if (starting || session) return;
+      callType = choice.id;
+      renderCalls();
+    });
+    holder.append(button);
+  }
+  renderCalls();
+}
+
+// Without a configured access code, the page unlocks itself; the cookie it receives still
+// identifies the session owner, and is refreshed before each start because it expires.
+let openAccess = false;
+async function unlockOpenAccess(signal?: AbortSignal) {
+  await api("/voice/access", "POST", { code: "" }, signal);
+  openAccess = enabled = true;
+  start.disabled = starting || !!session;
+}
 api("/health")
-  .then((health) => {
+  .then(async (health) => {
+    if (health.access === "open") await unlockOpenAccess();
+    else access.hidden = false;
     el("connection").textContent =
       health.status === "ready" ? "Ready when you are" : "Setup required";
     diagnostic(health);
+    await loadCalls().catch(() => {});
     if (health.status !== "ready")
       error(
         "Open Diagnostics for missing configuration or unavailable dependencies.",

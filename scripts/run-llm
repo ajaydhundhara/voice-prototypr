@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Local chat LLM: OpenAI-compatible mlx_lm server on 127.0.0.1:8082 (.venv-models).
+set -euo pipefail
+cd "$(dirname "$0")/.."
+exec .venv-models/bin/python -m mlx_lm.server \
+  --host 127.0.0.1 \
+  --port "${LLM_PORT:-8082}" \
+  --model "${LLM_LOCAL_MODEL:-mlx-community/gemma-4-e4b-it-4bit}" \
+  --temp 0.3 \
+  --chat-template-args '{"enable_thinking": false}' \
+  --max-tokens 400

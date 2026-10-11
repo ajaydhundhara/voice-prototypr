@@ -16,11 +16,11 @@ Both local models run in this repository: Gemma 4 through the public `mlx_vlm.se
 |---|---|
 | Worker | Python LiveKit Agents on the Mac; one active session |
 | Browser | TypeScript + LiveKit browser SDK; desktop Chrome |
-| Access | Operator-issued access code exchanged for an HttpOnly cookie; temporary Cloudflare Quick Tunnel for HTTPS |
-| Turn boundaries | One endpointing path on Silero probabilities: 300 ms pre-roll, 150 ms minimum speech, 600 ms trailing silence, 30 s maximum, 200 ms contiguous speech for barge-in |
+| Access | Optional operator-issued access code exchanged for an HttpOnly cookie (without a code, the page obtains the cookie itself); temporary Cloudflare Quick Tunnel for HTTPS |
+| Turn boundaries | One endpointing path on Silero probabilities: 300 ms pre-roll, 150 ms minimum speech, 600 ms trailing silence, 30 s maximum, 200 ms contiguous speech for barge-in, raised to 700 ms while the agent speaks; shorter speech that ends while the agent is still speaking is a backchannel ("हम्म", "हां जी") and is dropped without a turn |
 | Replies | Latest six exchanges; at most two sentences and 80 words; each sentence validated before synthesis |
 | Interruption | Generation fence first, then playback clear, then cancellation of LLM/TTS; late output discarded; no automatic replay |
-| Storage | In-memory conversation; no raw audio or transcripts in logs |
+| Storage | In-memory conversation; no raw audio or transcripts in logs. Opt-in local call records (`CALL_RECORDS_DIR`) keep transcripts, timings, token use, and machine load for review: owner-only files, pruned after `CALL_RECORDS_DAYS` (default 7), deletable per call |
 | Fallback | No automatic vendor fallback |
 | TTS voice | Cloned from an operator-supplied Hindi reference recording in `voices/`; Qwen3-TTS Base has no preset voices and does not list Hindi among its ten languages |
 
@@ -40,5 +40,6 @@ Both local models run in this repository: Gemma 4 through the public `mlx_vlm.se
 - Speech-end time is estimated from audio duration and excludes VAD inference lag, so reported latencies are slight underestimates.
 - Barge-in cancellation stops local synthesis at the next streamed chunk. Measured locally: the next reply's first audio 0.22–0.24 s after cancelling a long sentence (it was 5.7 s when the server ran synthesis to completion).
 - Measured locally with a synthetic voice: first TTS audio about 0.2 s, synthesis about 2× real time; Gemma transcription about 1.1 s warm and about 4 s on the first request.
-- No semantic turn detection, TTS text normalization (₹, lakh/crore, BHK), or AI-disclosure completion enforcement.
+- No semantic turn detection or AI-disclosure completion enforcement. TTS text normalization (numbers, rupee amounts, acronyms to Devanagari) exists since 2026-09-29 but is rule-based; unusual formats still reach the TTS as written.
+- Qwen3-TTS has no Hindi training. Deterministic decoding, Devanagari text, and number words made measured output consistent and intelligible (2026-09-29), but accent quality remains limited; a Hindi-trained TTS is the long-term fix.
 - The conversation interface is text in, text stream out; the policy runtime will need structured response plans and tool results.

@@ -35,3 +35,14 @@ class Playback(Protocol):
     async def write(self, chunk: PCM) -> None: ...
     async def drain(self) -> None: ...
     def clear(self) -> None: ...
+
+
+@dataclass(frozen=True)
+class ScriptEnd:
+    """A line the reply model speaks verbatim to finish a call. `outcome` is recorded for the
+    call; `action` is the side effect the line claims, if any, so it can be requested when the
+    line is actually spoken. See docs/specs/call-script.md."""
+
+    line: str
+    outcome: str
+    action: str | None = None

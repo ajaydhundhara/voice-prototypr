@@ -8,7 +8,9 @@ import math
 import struct
 import time
 import wave
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
+from contextlib import suppress
+from urllib.parse import urlparse
 
 import httpx
 
@@ -17,10 +19,12 @@ from .contracts import PCM, Transcript
 
 PROMPT = (
     "You are an AI voice assistant in a technical audio demo. Speak natural, concise Hinglish "
-    "matching the user's language. You have no business tools and cannot make bookings or send "
+    "matching the user's language, written in Devanagari script with acronyms in Latin letters. "
+    "You have no business tools and cannot make bookings or send "
     "messages. Never claim otherwise. Answer in at most two short complete sentences, 80 words "
     "total. Plain spoken text only, no markdown. Do not invent a transcript or unheard details."
 )
+LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
 ASR_PROMPT = (
     "Transcribe the audio exactly, preserving Hindi and English. Return only the transcript."
 )
@@ -34,6 +38,23 @@ def wav_bytes(pcm: bytes, rate: int = 16000) -> bytes:
         wav.setframerate(rate)
         wav.writeframes(pcm)
     return out.getvalue()
+
+
+def usage_fields(payload: dict) -> dict:
+    """Token counts and server timings from an OpenAI-compatible response or final stream chunk.
+
+    Counts only, never content. Local mlx servers add `timings`; hosted providers may not."""
+    usage = payload.get("usage") or {}
+    timings = payload.get("timings") or {}
+    fields = {
+        "prompt_tokens": usage.get("prompt_tokens"),
+        "cached_tokens": (usage.get("prompt_tokens_details") or {}).get("cached_tokens"),
+        "completion_tokens": usage.get("completion_tokens"),
+        "prompt_ms": timings.get("prompt_ms"),
+        "tokens_per_s": timings.get("predicted_per_second"),
+        "peak_memory_gb": timings.get("peak_memory"),
+    }
+    return {key: value for key, value in fields.items() if value is not None}
 
 
 def extract_text(payload: object) -> str:
@@ -54,8 +75,14 @@ def extract_text(payload: object) -> str:
 
 
 class Gemma:
-    def __init__(self, settings: Settings, client: httpx.AsyncClient):
-        self.s, self.client = settings, client
+    def __init__(
+        self,
+        settings: Settings,
+        client: httpx.AsyncClient,
+        on_usage: Callable[[dict], None] | None = None,
+    ):
+        """`on_usage` receives token counts for each transcription (call records)."""
+        self.s, self.client, self.on_usage = settings, client, on_usage
 
     async def transcribe(self, audio: bytes) -> Transcript:
         payload = {
@@ -81,50 +108,156 @@ class Gemma:
         async with asyncio.timeout(15):
             response = await self.client.post(self.s.gemma_url, json=payload)
             response.raise_for_status()
-            text = extract_text(response.json())
+            body = response.json()
+            text = extract_text(body)
+        if self.on_usage and isinstance(body, dict):
+            self.on_usage({"purpose": "asr", "audio_ms": len(audio) / 32, **usage_fields(body)})
         if not text or len(text) > 12000:
             raise ValueError("empty_or_oversized_transcript")
         return Transcript(text)
 
+    async def warm(self) -> None:
+        """Run one tiny transcription so the model is resident before the caller's first turn.
+
+        An idle local server's weights get paged out under memory pressure; the first request
+        then took over 20 s on an M4 Air, past the turn's recognition timeout. Best effort.
+        """
+        with suppress(Exception):
+            await self.transcribe(b"\x00\x00" * 8000)
+
 
 class HostedLLM:
-    def __init__(self, settings: Settings, client: httpx.AsyncClient):
-        self.s, self.client = settings, client
+    def __init__(
+        self,
+        settings: Settings,
+        client: httpx.AsyncClient,
+        system_prompt: str = PROMPT,
+        on_usage: Callable[[dict], None] | None = None,
+    ):
+        """`on_usage` receives token counts per request (call records); only then are streams
+        asked to report usage, so providers without `stream_options` are unaffected."""
+        self.s, self.client, self.system_prompt = settings, client, system_prompt
+        self.on_usage = on_usage
+        self.requests = 0
+        self.tasks: set[asyncio.Task] = set()
+
+    async def warm(self) -> None:
+        """Prefill the system prompt so the first caller turn skips reading it.
+
+        Local servers cache the shared prompt prefix; hosted ones ignore the request. Best effort.
+        """
+        try:
+            response = await self.client.post(
+                self.s.llm_url,
+                headers={"Authorization": f"Bearer {self.s.llm_api_key}"},
+                json={
+                    "model": self.s.llm_model,
+                    "max_tokens": 1,
+                    "messages": [
+                        {"role": "system", "content": self.system_prompt},
+                        {"role": "user", "content": "."},
+                    ],
+                },
+                timeout=httpx.Timeout(60, connect=5),
+            )
+            response.raise_for_status()
+            if self.on_usage:
+                self.on_usage({"purpose": "warm", "messages": 2, **usage_fields(response.json())})
+        except (httpx.HTTPError, ValueError):
+            pass
 
     async def stream(self, history: list[dict[str, str]]) -> AsyncIterator[str]:
-        async with self.client.stream(
-            "POST",
-            self.s.llm_url,
-            headers={"Authorization": f"Bearer {self.s.llm_api_key}"},
-            json={
-                "model": self.s.llm_model,
-                "stream": True,
-                "max_tokens": 240,
-                "messages": [{"role": "system", "content": PROMPT}, *history],
-            },
-            timeout=httpx.Timeout(15, connect=5),
-        ) as response:
+        self.requests += 1
+        request, messages = self.requests, len(history) + 1
+        reported, streamed, outcome = False, 0, "error"
+        try:
+            async with self.client.stream(
+                "POST",
+                self.s.llm_url,
+                headers={"Authorization": f"Bearer {self.s.llm_api_key}"},
+                json={
+                    "model": self.s.llm_model,
+                    "stream": True,
+                    "max_tokens": 400,  # the pitch runs up to four Devanagari sentences
+                    "messages": [{"role": "system", "content": self.system_prompt}, *history],
+                    **({"stream_options": {"include_usage": True}} if self.on_usage else {}),
+                },
+                timeout=httpx.Timeout(15, connect=5),
+            ) as response:
+                response.raise_for_status()
+                finish = None
+                async for line in response.aiter_lines():
+                    if len(line) > 65536:
+                        raise ValueError("llm_event_too_large")
+                    if not line.startswith("data:"):
+                        continue
+                    data = line[5:].strip()
+                    if data == "[DONE]":
+                        outcome = "complete"
+                        return
+                    event = json.loads(data)
+                    if self.on_usage and event.get("usage"):
+                        reported = True
+                        self.on_usage(
+                            {
+                                "purpose": "reply",
+                                "request": request,
+                                "messages": messages,
+                                **usage_fields(event),
+                            }
+                        )
+                    choices = event.get("choices", [])
+                    if choices:
+                        content = choices[0].get("delta", {}).get("content")
+                        if content:
+                            streamed += len(content)
+                            yield content
+                        finish = choices[0].get("finish_reason") or finish
+                        # A cut-off reply must not have its last fragment spoken as complete.
+                        if finish == "length":
+                            raise ValueError("llm_truncated")
+                if finish != "stop":
+                    raise ValueError("llm_stream_incomplete")
+                outcome = "complete"
+        except (GeneratorExit, asyncio.CancelledError):
+            # The speech gate stopped reading after its sentence limit, or the caller interrupted.
+            outcome = "closed_early"
+            raise
+        finally:
+            if self.on_usage and not reported:
+                self.on_usage(
+                    {
+                        "purpose": "reply",
+                        "request": request,
+                        "messages": messages,
+                        "stream": outcome,
+                        "streamed_chars": streamed,
+                    }
+                )
+                if urlparse(self.s.llm_url).hostname in LOCAL_HOSTS:
+                    task = asyncio.create_task(self._count(request, history))
+                    self.tasks.add(task)
+                    task.add_done_callback(self.tasks.discard)
+
+    async def _count(self, request: int, history: list[dict[str, str]]):
+        """Prompt size of a reply whose stream ended before the server reported usage (it does
+        so only at the end): the same messages with one output token, served almost entirely
+        from a local server's prompt cache (about 0.3 s). Call records only."""
+        with suppress(Exception):
+            response = await self.client.post(
+                self.s.llm_url,
+                headers={"Authorization": f"Bearer {self.s.llm_api_key}"},
+                json={
+                    "model": self.s.llm_model,
+                    "max_tokens": 1,
+                    "messages": [{"role": "system", "content": self.system_prompt}, *history],
+                },
+                timeout=httpx.Timeout(15, connect=5),
+            )
             response.raise_for_status()
-            finish = None
-            async for line in response.aiter_lines():
-                if len(line) > 65536:
-                    raise ValueError("llm_event_too_large")
-                if not line.startswith("data:"):
-                    continue
-                data = line[5:].strip()
-                if data == "[DONE]":
-                    return
-                choices = json.loads(data).get("choices", [])
-                if choices:
-                    content = choices[0].get("delta", {}).get("content")
-                    if content:
-                        yield content
-                    finish = choices[0].get("finish_reason") or finish
-                    # A cut-off reply must not have its last fragment spoken as complete.
-                    if finish == "length":
-                        raise ValueError("llm_truncated")
-            if finish != "stop":
-                raise ValueError("llm_stream_incomplete")
+            fields = usage_fields(response.json())
+            keep = {k: fields[k] for k in ("prompt_tokens", "cached_tokens") if k in fields}
+            self.on_usage({"purpose": "prompt_count", "request": request, **keep})
 
 
 def decode_audio(event: dict) -> PCM:
@@ -293,6 +426,25 @@ class Qwen:
                 if cancel_at:
                     self.last_cancel_completion_ms = (time.perf_counter() - cancel_at) * 1000
                 await put(None)
+
+    async def warm(self) -> None:
+        """Synthesize one short word and discard it, so the first reply does not wait for an idle
+        server's weights to page back in. Bypasses `stream`: a failed warm-up must not poison
+        the adapter. Best effort."""
+        with suppress(Exception):
+            async with self.client.stream(
+                "POST",
+                self.s.qwen_url,
+                json={
+                    "model": self.s.qwen_model,
+                    "voice": self.s.qwen_voice,
+                    "input": "जी।",
+                    "stream": True,
+                },
+                timeout=httpx.Timeout(60, connect=5),
+            ) as response:
+                async for _ in response.aiter_lines():
+                    pass
 
     async def close(self):
         for task in list(self.tasks):
