@@ -1,6 +1,6 @@
 # CRM Backend: Build Plan
 
-Status: planned, 2026-10-17; not started. This is the order in which to build the backend described in the [CRM backend plan](crm-backend.md), broken into tasks that each end in a check. What to build is defined elsewhere: tables in [crm-schema.md](crm-schema.md), routes in [crm-api.md](crm-api.md), screens in [crm-ui.md](crm-ui.md). This file adds the sequence, the setup, what each task must prove, and the few things the specifications were missing.
+Status: in progress. Task 0.1: decisions recorded on 2026-10-17; the WhatsApp test account is still to be set up. This is the order in which to build the backend described in the [CRM backend plan](crm-backend.md), broken into tasks that each end in a check. What to build is defined elsewhere: tables in [crm-schema.md](crm-schema.md), routes in [crm-api.md](crm-api.md), screens in [crm-ui.md](crm-ui.md). This file adds the sequence, the setup, what each task must prove, and the few things the specifications were missing.
 
 ## Outcome
 
@@ -12,24 +12,26 @@ Scope throughout: one pilot workspace, plus one synthetic workspace kept only to
 
 ### Decisions
 
-Each row has a default, so work can start before every question is settled.
+Everything needed by phases 1 and 2 was decided on 2026-10-17. The later rows are defaults, so work does not wait on them.
 
-| Decision | Start with | Needed by |
-|---|---|---|
-| Database | PostgreSQL 18, from Homebrew, already running on this Mac | Phase 1 |
-| Database access | SQLAlchemy 2 (async) with the psycopg 3 driver; Alembic for migrations | Phase 1 |
-| Where the code lives | `src/crm/` in this repository, sharing the Python environment and the lock file | Phase 1 |
-| Ports | CRM API on 8100; the voice API keeps 8000 | Phase 1 |
-| Sign-in | Email and password, hashed with Argon2id | Phase 1 |
-| File storage | A private folder outside version control, behind a storage interface; object storage once hosted | Phase 1 |
-| Live updates between processes | PostgreSQL `LISTEN` and `NOTIFY`; no Redis and no message broker | Phase 1 |
-| Phone numbers | The `phonenumbers` library, E.164, India as the default region | Phase 2 |
-| Who gets a new lead | The workspace's default owner; rules for spreading leads come later | Phase 2 |
-| WhatsApp business account and number | One account you control, through Meta directly | Start now: verification and template approval take time. Needed in phase 4 |
-| Public address for webhooks while developing | A tunnel to the developer's machine, as the browser harness already uses for remote tests | Phase 4 |
-| Model provider for the agent layer | Claude, through Amazon Bedrock with processing kept in India or through Anthropic's API, behind one interface | Phase 5 |
-| Screens during the build | None until phase 4 is done; then the inbox and the lead's timeline | After phase 4 |
-| Where the pilot runs | Voice on Mac Studio machines; the backend on the same machine or on a small server in Mumbai with managed PostgreSQL | Phase 7 |
+| Decision | Choice | Needed by | Status |
+|---|---|---|---|
+| Database | PostgreSQL 18, from Homebrew, already running on this Mac | Phase 1 | Decided 2026-10-17 |
+| Database access | The SQLAlchemy 2 ORM, async, with the psycopg 3 driver; Alembic for migrations | Phase 1 | Decided 2026-10-17 |
+| Where the code lives | `src/crm/` in this repository, sharing the Python environment and the lock file | Phase 1 | Decided 2026-10-17 |
+| Ports | CRM API on 8100; the voice API keeps 8000 | Phase 1 | Decided 2026-10-17 |
+| Sign-in | Email and password, hashed with Argon2id | Phase 1 | Decided 2026-10-17 |
+| Invitation and password-reset links | Returned to an admin to pass on, until the backend can send email | Phase 1 | Decided 2026-10-17 |
+| Who can see a lead | Every member sees every lead; only its owner or a manager changes it | Phase 1 | Decided 2026-10-17 |
+| File storage | A private folder outside version control, behind a storage interface; object storage once hosted | Phase 1 | Decided 2026-10-17 |
+| Live updates between processes | PostgreSQL `LISTEN` and `NOTIFY`; no Redis and no message broker | Phase 1 | Decided 2026-10-17 |
+| Phone numbers | The `phonenumbers` library, E.164, India as the default region | Phase 2 | Decided 2026-10-17 |
+| Who gets a new lead | The workspace's default owner, set in its settings; a manager reassigns. Rules for spreading leads come later | Phase 2 | Decided 2026-10-17 |
+| WhatsApp account | Your own company's Meta business account, through Meta directly. Meta's test number, sending to up to five confirmed phones, is enough for phase 4; business verification only when a real number is wanted | Set up now; needed in phase 4 | Decided 2026-10-17 |
+| Public address for webhooks while developing | A tunnel to the developer's machine, as the browser harness already uses for remote tests | Phase 4 | Default |
+| Model provider for the agent layer | Claude, through Amazon Bedrock with processing kept in India or through Anthropic's API, behind one interface | Phase 5 | Open |
+| Screens during the build | None until phase 4 is done; then the inbox and the lead's timeline | After phase 4 | Default |
+| Where the pilot runs | Voice on Mac Studio machines; the backend on the same machine or on a small server in Mumbai with managed PostgreSQL | Phase 7 | Open |
 
 ### How the work is done
 
@@ -71,9 +73,12 @@ The journey steps are the ten in [The first journey](crm-backend.md#the-first-jo
 
 ### 0.1 Settle the decisions
 
-- Accept or change each default in [Decisions](#decisions). Apply for the WhatsApp business account now, whatever else is undecided.
+- Accept or change each default in [Decisions](#decisions).
+- Set up WhatsApp for development: a Meta business account for your company; a Meta developer app with the WhatsApp product, which comes with a test business account and a test number; and up to five test phones, each confirmed with a code sent to it on WhatsApp. Business verification is not needed for this.
 
-**Done when:** every row needed by phases 1 and 2 has an answer, and the WhatsApp application is submitted.
+**Done when:** every row needed by phases 1 and 2 has an answer, and the developer app exists with its test number and at least one confirmed test phone.
+
+Status: decisions recorded on 2026-10-17. The WhatsApp developer app is waiting on the account owner. Phase 1 does not depend on it, so work continues with 0.2.
 
 ### 0.2 Write the first journey as tests
 
@@ -411,8 +416,6 @@ That is all 60 tables in the schema: the 59 from before, plus `idempotency_keys`
 | Point | Settle in | Proposed |
 |---|---|---|
 | What approve-everything covers | Phase 5 | The call summary and the lead brief are written regardless; anything that changes a record or reaches a customer waits |
-| Whether a salesperson sees other people's leads | Phase 1 | Yes, read only |
-| How invitation and reset links reach people | Phase 1 | An admin passes the link on, until the backend can send email |
 | Revoking a published version | Phase 2 | Add the route when a wrong fact is first published in testing |
 | Rupees or dollars for AI cost | Phase 5 | Dollars, until a conversion rate has a home in the settings |
 

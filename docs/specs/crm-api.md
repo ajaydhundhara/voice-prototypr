@@ -45,7 +45,7 @@ A membership holds one or more roles. The tables below use these short names.
 | approver | A member with the approver role. Being an admin does not include it |
 | admin | An admin |
 
-Proposed and not yet agreed: every member can read every lead in the workspace, and only its owner or a manager can change it. See [Left open](#left-open).
+Decided on 2026-10-17: every member can read every lead in the workspace, and only its owner or a manager can change it.
 
 ### Writes
 
@@ -136,7 +136,7 @@ All paths below are under `/v1`. "Who" uses the short names from [Roles](#roles)
 | Method and path | Who | What it does |
 |---|---|---|
 | `GET /users` | member | Members with roles and state. Everyone needs the names, for owner pickers |
-| `POST /users` | admin | Invites a person: email, name, roles. Creates the membership as `invited` and a one-time link |
+| `POST /users` | admin | Invites a person: email, name, roles. Creates the membership as `invited` and a one-time link, which is returned to the admin to pass on until the backend can send email |
 | `PATCH /users/{id}` | admin | Changes roles, disables or removes a member. The last admin cannot be removed |
 | `GET /tenants/current` | member | Name, timezone and settings |
 | `PATCH /tenants/current` | admin | Limits per customer and working hours |
@@ -509,8 +509,6 @@ Writing the routes out one by one showed a few that the plan's summary table lac
 
 | Question | Proposed here |
 |---|---|
-| May a salesperson see leads they do not own | Yes, read only; only the owner or a manager changes a lead |
-| How invitation and reset links reach people, since the backend cannot send email yet | An admin copies the link from the response to `POST /users` and passes it on; reset by email waits for a sender |
 | Revoking a published version: the status exists and no route sets it | Add `POST /project-versions/{id}/revoke` when the first wrong fact is published in testing |
 | Whether the per-customer limits stop a person, or only the AI | Only the AI; a person sees the count |
 | Session lifetimes, idempotency key retention, rate limits | The values in [Conventions](#conventions); rate limits set in phase 7 |

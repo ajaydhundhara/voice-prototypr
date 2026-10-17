@@ -362,6 +362,8 @@ Phases 1 to 4 complete steps 1 to 5 and 8 to 10 of the first journey, and phase 
 | Sign-in method | Email and password for the prototype | Phase 1 |
 | Tenant and opportunity model | Developers; one contact and one project | Phase 0 |
 
+On 2026-10-17 the sign-in method and the WhatsApp account (your own, through Meta directly) were decided, with the rest of the build plan's [Decisions](crm-build-plan.md#decisions) table, which is where decisions are recorded from now on.
+
 ## Sources
 
 Agent design and practice:

@@ -398,5 +398,4 @@ The plan proposes building no screens until phase 4 is done, and then the inbox 
 | A third call type | "Post-visit call" appears on Pipeline, My day and AI controls, and the call script has two call types, `intro` and `follow-up` | Write the post-visit script before these labels can be real |
 | Visit reminders | "Reminder Fri" on Pipeline and a `visit_reminder` template in Settings; the plan's first journey sends only a confirmation | Treat a reminder as a follow-up rule that suggests a template message |
 | What "Approve everything" covers | AI controls lists "Write the call summary: Applies" while the switch is on | The summary and the brief are the AI's own notes and change nothing else, so they are written regardless; everything that changes a record or reaches a customer waits |
-| Whether a salesperson sees other people's leads | The owner filter on Pipeline | Yes, read only |
 | Rupees or dollars for AI cost | "Why this suggestion" on the AI inbox | Dollars, until a conversion rate has a home in settings |
