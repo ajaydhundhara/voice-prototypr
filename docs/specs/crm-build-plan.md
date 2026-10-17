@@ -1,0 +1,419 @@
+# CRM Backend: Build Plan
+
+Status: planned, 2026-10-17; not started. This is the order in which to build the backend described in the [CRM backend plan](crm-backend.md), broken into tasks that each end in a check. What to build is defined elsewhere: tables in [crm-schema.md](crm-schema.md), routes in [crm-api.md](crm-api.md), screens in [crm-ui.md](crm-ui.md). This file adds the sequence, the setup, what each task must prove, and the few things the specifications were missing.
+
+## Outcome
+
+By the end of phase 4, the first journey runs through the API from an enquiry to a brochure delivered on a test phone, with the browser voice agent making the calls and the visit confirmed and completed. Phase 5 adds the AI's record of each call and the suggestions inbox, which completes the journey. Phase 6 gives a salesperson a working day through the API: daily plan, assistant, reply drafts, follow-ups. Phase 7 prepares it for a pilot.
+
+Scope throughout: one pilot workspace, plus one synthetic workspace kept only to prove isolation; browser calls only; WhatsApp to allowed test numbers only; synthetic contacts only, never real customer data. No web screens are built before phase 4 is done.
+
+## Before starting
+
+### Decisions
+
+Each row has a default, so work can start before every question is settled.
+
+| Decision | Start with | Needed by |
+|---|---|---|
+| Database | PostgreSQL 18, from Homebrew, already running on this Mac | Phase 1 |
+| Database access | SQLAlchemy 2 (async) with the psycopg 3 driver; Alembic for migrations | Phase 1 |
+| Where the code lives | `src/crm/` in this repository, sharing the Python environment and the lock file | Phase 1 |
+| Ports | CRM API on 8100; the voice API keeps 8000 | Phase 1 |
+| Sign-in | Email and password, hashed with Argon2id | Phase 1 |
+| File storage | A private folder outside version control, behind a storage interface; object storage once hosted | Phase 1 |
+| Live updates between processes | PostgreSQL `LISTEN` and `NOTIFY`; no Redis and no message broker | Phase 1 |
+| Phone numbers | The `phonenumbers` library, E.164, India as the default region | Phase 2 |
+| Who gets a new lead | The workspace's default owner; rules for spreading leads come later | Phase 2 |
+| WhatsApp business account and number | One account you control, through Meta directly | Start now: verification and template approval take time. Needed in phase 4 |
+| Public address for webhooks while developing | A tunnel to the developer's machine, as the browser harness already uses for remote tests | Phase 4 |
+| Model provider for the agent layer | Claude, through Amazon Bedrock with processing kept in India or through Anthropic's API, behind one interface | Phase 5 |
+| Screens during the build | None until phase 4 is done; then the inbox and the lead's timeline | After phase 4 |
+| Where the pilot runs | Voice on Mac Studio machines; the backend on the same machine or on a small server in Mumbai with managed PostgreSQL | Phase 7 |
+
+### How the work is done
+
+- Each task lands with its tests. The existing voice tests keep passing, and the browser harness works at every commit.
+- Database tests run against real PostgreSQL as the application role, never as a superuser or the owner of the tables.
+- The first journey is one test module, written in phase 0 with every step marked as expected to fail. A step's mark is removed in the task that makes it pass, and the test then stays green.
+- Every route is listed in one route-table test that checks sign-in, role and the answer for another workspace's record. A new route cannot skip those checks unnoticed.
+- `ruff` and `pytest` pass before each commit. Commits are small, about one per task. Commands go into the README only after they have been run.
+- No secrets in the repository: placeholders go in `.env.example`, and WhatsApp credentials are stored encrypted with a key taken from the environment.
+- A column that refers to a table from a later phase gets its foreign key in that later phase's migration.
+
+### What is reused
+
+| Existing code | Used for |
+|---|---|
+| `policy_plane` models, `load_project`, `check`, `freshness` | Validating imported project and call-script versions; the price freshness rule |
+| `policy_plane.prompt.instructions_for` and `policy_plane.script` | Compiling a call in the backend from the pinned versions instead of from files |
+| The `voice_plane` worker, engine and fake engine | The call itself; the fake engine drives the worker's contract tests |
+| `voice_plane.observe.CallRecord` and the `.calls/` records | The worker's local buffer while the backend is unreachable, replayed afterwards |
+| `projects/ats-homekraft/` | The first project version and call-script version to import |
+| The origin check and settings pattern in `voice_plane` | The same conventions in the CRM API |
+
+## Phases at a glance
+
+| Phase | Builds | New tables | Journey steps that pass | Relative size |
+|---|---|---|---|---|
+| 0 | The contract and the journey test | None | None; all fail for the right reason | Small |
+| 1 | Foundation | 11 | None; the isolation test passes | Large |
+| 2 | CRM core | 25 | 1 | Large |
+| 3 | Voice integration | 3 | 2, 3, 4 | Medium |
+| 4 | Actions and WhatsApp | 7 | 5, 8, 9, 10 | Large |
+| 5 | Agent layer, first version | 8 | 6, 7 | Medium |
+| 6 | Assistant, drafts and monitors | 6 | The working day | Large |
+| 7 | Hardening and MCP | None | The delivery-plan scenarios that apply | Medium |
+
+The journey steps are the ten in [The first journey](crm-backend.md#the-first-journey). Sizes are relative to each other, not estimates of time.
+
+## Phase 0: the contract and the journey test
+
+### 0.1 Settle the decisions
+
+- Accept or change each default in [Decisions](#decisions). Apply for the WhatsApp business account now, whatever else is undecided.
+
+**Done when:** every row needed by phases 1 and 2 has an answer, and the WhatsApp application is submitted.
+
+### 0.2 Write the first journey as tests
+
+- `tests/crm/test_first_journey.py`: one test per journey step, made through the HTTP API.
+- A fake voice worker that posts scripted turns, events, actions and the end through `/internal/v1`, and a fake WhatsApp provider that accepts sends and lets a test deliver webhooks.
+- Fixtures: synthetic contacts on test numbers, and the Grandstand files as the project.
+- Every step marked as expected to fail, strictly, so a step that starts passing early is noticed.
+
+**Done when:** the module runs and each step fails because a route does not exist yet, not because of a fixture error.
+
+## Phase 1: foundation
+
+### 1.1 Package and settings
+
+- `src/crm/`: `api.py` (the application), `worker.py` (the job runner), `settings.py` (settings prefixed `CRM_`), `db.py`, and one package per module: identity, catalog, crm, conversations, actions, channels, agents, platform.
+- Add SQLAlchemy, Alembic, psycopg, argon2-cffi and python-multipart to `requirements.in` and regenerate the lock; later phases add their own dependencies the same way.
+- Include `crm*` in the package list in `pyproject.toml`. Add `scripts/run-crm-api` and `scripts/run-crm-worker`, and the new settings to `.env.example` as placeholders.
+
+**Done when:** `GET /health` reports whether the database is reachable, and `ruff` and the whole test suite pass.
+
+### 1.2 Database, roles and migrations
+
+- `scripts/crm-db` creates two roles and the development and test databases, with the `citext` and `pg_trgm` extensions. One role owns the tables and runs migrations; the application role owns nothing and cannot bypass row-level security.
+- Alembic in `migrations/`, run as the owner.
+- A test fixture builds the test database from the migrations once per run and empties the tables between tests.
+
+**Done when:** an empty database migrates to the latest version, and the application role can neither create a table nor turn row-level security off.
+
+### 1.3 Workspace isolation
+
+- A migration helper for business tables: `tenant_id`, foreign keys that include it, row-level security enabled and forced, and one policy with both `USING` and `WITH CHECK` on the current workspace setting.
+- Each request runs in one transaction that first calls `set_config('app.tenant_id', …, true)` with the workspace from the session. Nothing else sets it; the job worker sets it for each job.
+- A test that finds every table with a `tenant_id` column and fails if it has no forced policy.
+
+**Done when:** with two seeded workspaces, plain SQL as the application role sees only the current workspace's rows, and writing a row for the other workspace fails.
+
+### 1.4 Request conventions
+
+- The error shape and codes from the API spec, request ids, and the origin check.
+- Idempotency: the `idempotency_keys` table, which this plan adds to the schema. A repeat with the same key and body returns the stored response; a different body is `IDEMPOTENCY_CONFLICT`; a repeat that arrives while the first is still running is told to retry.
+- `expected_revision` on updates, cursor pagination, and rejecting unknown query parameters.
+
+**Done when:** a repeated request creates no second row and returns the first response; a stale revision returns `STALE_REVISION` with the current one; a misspelled filter returns `422`.
+
+### 1.5 Sign-in, members and roles
+
+- Users, memberships, sessions and one-time links. Argon2id hashes, the session cookie, and session expiry when idle and at a maximum age. Invitation and password-reset links are returned to an admin to pass on.
+- Each route declares the roles that may call it.
+- `GET /me`, `GET` and `POST /users`, `PATCH /users/{id}`, `GET` and `PATCH /tenants/current`, and the sign-in routes.
+- `python -m crm.seed` creates the development workspace and its members, with passwords from the developer's `.env`, and the second, synthetic workspace.
+
+**Done when:** a member signs in and out; a password change ends their other sessions; the last admin cannot be removed.
+
+### 1.6 Audit and the event history
+
+- An `audit_events` row is written in the same transaction as each change.
+- `events` rows are appended the same way, each followed by a `NOTIFY` carrying the event's id.
+- The route-table test: every route declares its roles; without sign-in the answer is `401`; with another workspace's id it is `404`.
+
+**Done when:** every write so far produces exactly one audit row, and the route-table test covers every route.
+
+### 1.7 Background jobs
+
+- `jobs` with leases taken by `FOR UPDATE SKIP LOCKED`, retry with backoff, a maximum number of attempts, and a final failed state.
+- A job is added in the same transaction as the change that causes it, which makes the jobs table the outbox.
+- `python -m crm.worker` runs the jobs, each inside its own workspace.
+
+**Done when:** two workers never take the same job; a job whose worker died runs again once its lease ends; a job added in a transaction that rolled back never runs.
+
+### 1.8 Files
+
+- `POST /files` with size and type limits, the storage interface, and the private development folder, ignored by Git.
+- `GET /files/{id}/url` returns a short-lived signed link, served by the API.
+
+**Done when:** a file uploaded in one workspace cannot be fetched from the other, and an expired link is refused.
+
+### 1.9 The live stream
+
+- `GET /v1/stream` as server-sent events. The API process listens for notifications and passes each event to the open streams allowed to see it.
+- Reconnecting with `Last-Event-ID` replays what was missed; a reconnect from too far back gets `resync`.
+
+**Done when:** a change made by one session, or by the job worker, reaches another session's stream within a second, and a reconnect replays what it missed.
+
+**Phase 1 checkpoint:** the isolation test passes across every table and route, and jobs and the stream work across processes.
+
+## Phase 2: CRM core
+
+### 2.1 Projects and call-script versions
+
+- `POST /projects`; import, read, validate and publish versions; reconfirm prices; the same set for call-script versions.
+- Validation uses `policy_plane`'s models and `check`, and stores the results on the version. Publishing is for approvers, and supersedes the previous version in the same transaction.
+- Freshness uses `policy_plane`'s rule, counting from the later of the version's own date and its latest reconfirmation.
+- The seed imports `projects/ats-homekraft/` as the first published versions of Grandstand and its call script.
+
+**Done when:** Grandstand imports, passes its checks and publishes; a call compiled from the published versions is byte-identical to what the worker compiles from the files today; reconfirming moves the quote-until date without creating a version.
+
+### 2.2 Materials
+
+- Materials and their versions: create, upload, approve, and the `sendable` filter. The WhatsApp copy of a file comes in phase 4.
+
+**Done when:** only an approved version is ever listed as sendable.
+
+### 2.3 Contacts
+
+- Contacts and contact points stored as E.164, with the duplicate check; search by name and by the digits of a number; the profile; merging.
+- Consents, do-not-contact (lifted only by a manager, with evidence), notes hidden from the AI by default, tags and bulk tagging with a result for each item.
+- Observations: adding or correcting a value supersedes the earlier one and keeps it.
+
+**Done when:** a number typed as `98765 43210` and as `+91 9876543210` is the same contact; after a merge the history of both appears under the one kept.
+
+### 2.4 Pipeline and leads
+
+- The default pipeline, seeded with the eight stages and their fixed categories, and the lost reasons.
+- Leads with or without a project; stage moves recorded in `stage_changes`; a won stage needs a booking reference and unit; a lost stage needs one of the lost reasons; pausing.
+- The list with card fields, the per-stage counts, and the AI states that already have data: do not contact, unassigned, paused. The others are added as their data arrives in later phases.
+- `action_requests` is created here and only records requests; nothing is sent until phase 4.
+
+**Done when:** the pipeline routes return the pilot's leads, with counts, for any combination of filters.
+
+### 2.5 Enquiries and imports
+
+- `POST /enquiries` finds or creates the contact, opens a lead unless one is already open for that project, assigns the default owner, and keeps the consent wording. An enquiry from someone on the do-not-contact list is stored, shown as blocked, and opens nothing.
+- Imports of CSV and Excel files with a column mapping, run as a job, keeping the result for every row.
+
+**Done when:** journey step 1 passes, and importing the same file twice creates nothing the second time.
+
+### 2.6 Tasks and visits
+
+- Tasks; visit requests and appointments with confirm, complete, did-not-come and cancel.
+- Confirming moves the lead to the appointment stage and records an action request for the confirmation message; completing moves it to the visited stage.
+
+**Done when:** each move between stages caused by a visit is recorded with its reason, and the confirmation is waiting as an action request.
+
+### 2.7 Timeline, search and counts
+
+- The timeline read from `events`, with one cursor and the kind filter; search across people and leads; `contact_stats`; `GET /me/badges`.
+
+**Done when:** every change made in this phase appears on the contact's timeline in order, and paging through it returns each item exactly once.
+
+**Phase 2 checkpoint:** journey step 1. An enquiry becomes a contact and a lead that can be moved, assigned and found.
+
+## Phase 3: voice integration
+
+### 3.1 Compile calls in the backend
+
+- One function takes the pinned project version, the pinned call-script version, the lead's details and the time, and returns the context described in the API spec, using `policy_plane` as it is.
+- The lead's details form a separate section of the instructions: where the enquiry came from, materials sent and whether they arrived, the last summary, open promises, confirmed preferences. A lead with no details compiles exactly as a call does today.
+
+**Done when:** the byte-identical check from 2.1 still passes for a lead with no details, and a lead's enquiry source appears in its compiled instructions.
+
+### 3.2 Start a call
+
+- `GET /opportunities/{id}/call-options` with every blocking reason.
+- `POST /opportunities/{id}/calls`: the same checks; a conversation with its pinned versions; a signed token for that conversation, which needs no table; a LiveKit room; and a worker dispatch carrying the conversation id and token. The response holds the join details for the customer-side browser.
+
+**Done when:** each blocking reason has a test, and a second start while a call is live returns `CALL_IN_PROGRESS`.
+
+### 3.3 The worker's internal routes
+
+- Context; events, stored by sequence number with repeats ignored; actions, stored as action requests; the end, which records the outcome, sets the first-contact time, moves a new lead to Contacted after its first two-way call, and emits `conversation.ended`.
+- The heartbeat, using the worker's own service credential from `api_tokens`.
+
+**Done when:** in contract tests with the fake engine, a whole scripted call is stored with its turns in order; resending any batch changes nothing; a token for one conversation is refused on another.
+
+### 3.4 Switch the worker
+
+- A CRM mode for the worker: the dispatch names a conversation; the worker fetches its context, posts events in small batches in the background with short timeouts, keeps writing its `.calls` record and sends what was missed once the backend answers again, and posts its actions and the end.
+- The file mode stays for development (`PROJECT_DIR`), chosen by a setting.
+
+**Done when:** stopping the CRM API in the middle of a call does not interrupt the call, and once the API is back the whole transcript is stored.
+
+### 3.5 Calls in the CRM
+
+- Listing and reading calls, the live stream of one call, ending a call from the API by closing its room, correcting an outcome, and logging a call a person made from their own phone. Calls join search and the timeline.
+- Until phase 5 adds `interventions`, a corrected outcome is recorded in `events` and `audit_events`.
+
+**Done when:** journey steps 2, 3 and 4 pass with the fake worker, and ending a call through the API ends it for the worker.
+
+### 3.6 The customer side for testing
+
+- The browser harness page gets a join mode: it opens the join link from the start-call response, so a tester can answer as the customer.
+
+**Done when:** a tester answers a Grandstand call started from the CRM; the transcript and outcome appear on the lead's timeline; and, checked by ear, the agent can say where the enquiry came from.
+
+**Phase 3 checkpoint:** a browser call started from a lead appears as a conversation with its transcript and outcome, and an outage of the backend does not interrupt the call.
+
+## Phase 4: actions and WhatsApp
+
+### 4.1 Action ledger and checks
+
+- The action types and their argument schemas, and the checks for each request: do-not-contact, consent, the messaging window, the per-customer limits for the AI, approved material, the test-number list outside production, and the ownership epoch. Each check and its result is stored on the request, with why it was allowed.
+- Execution by jobs. A request the provider never confirmed ends as `unknown` and is reconciled, never retried blindly.
+- `POST /actions`, the list, one request, and cancel.
+
+**Done when:** each check refuses with its own code in a test, and a provider timeout ends as `unknown` and is then reconciled.
+
+### 4.2 WhatsApp adapter
+
+- One provider interface, with the Meta Cloud API behind it and a fake for tests. Channel accounts with encrypted credentials; template sync; media uploads, tracked to their expiry and uploaded again before it.
+- Avoid the two defects recorded from the earlier backend: a template button keeps its original position, and the registration PIN is stored encrypted.
+
+**Done when:** templates sync from the test account, and an uploaded file is reused until shortly before its copy expires.
+
+### 4.3 Sending
+
+- `POST /contacts/{id}/messages` with the browser's message id; template and material sends; retrying a failed message.
+- Do-not-contact is checked again immediately before handing a message to the provider.
+
+**Done when:** a double-clicked send produces one message, and an opt-out recorded after a send was queued stops it.
+
+### 4.4 Webhook intake
+
+- Verification of the address; the signature checked over the raw body; the payload stored before answering; duplicates ignored; processing by the job worker; statuses that only move forward; a replay command for anything unprocessed.
+
+**Done when:** recorded payloads, including duplicates and statuses that arrive out of order, end in the right state, and a payload with a bad signature is stored as invalid and never processed.
+
+### 4.5 Incoming messages and advertisements
+
+- Contacts found or created by number; inbox threads; read state; the messaging window kept in `contact_stats`.
+- Click-to-WhatsApp referrals create the ad source and the enquiry; the lead waits without a project until someone assigns the ad.
+- An opt-out keyword suppresses the contact at once. This is a fixed rule; the model-based classifier comes in phase 6.
+
+**Done when:** a first message from an unknown number through an unassigned ad becomes a lead labelled "Ad not mapped", and assigning the ad completes its enquiry.
+
+### 4.6 Delivery outcomes
+
+- A failed brochure creates a task for the lead's owner; the status of each material sent goes into the next call's context; the visit confirmations recorded since phase 2 are now sent.
+
+**Done when:** journey steps 5, 8, 9 and 10 pass with the fake provider, and on a real test phone the brochure promised in a call arrives, with the timeline showing sent, delivered and read.
+
+**Phase 4 checkpoint:** a brochure promised in a call reaches a test phone, its delivery shows on the timeline, and an opt-out blocks the send.
+
+## Phase 5: agent layer, first version
+
+### 5.1 Model client and run records
+
+- One interface, the chosen provider behind it, and a fake for tests. Prompts kept as versioned files in the repository; structured output for everything that becomes data; the fixed instructions cached.
+- Every run and every step recorded with the model, prompt version, tokens and cost.
+
+**Done when:** any suggestion can be traced to the exact prompt version and model output that produced it.
+
+### 5.2 Post-call workflow
+
+- When a call ends: the summary; observations, each with the turns that support it, marked as AI inferred; a check that the recorded outcome matches what was said; and suggestions, each with its decision record of what was considered and what was blocked.
+
+**Done when:** journey step 6 passes with the fake model.
+
+### 5.3 Suggestions inbox
+
+- Listing, approving, editing and rejecting with a reason label. Approval creates the action request, allowed by a person. Edits and rejections are stored as interventions, and so are the outcome corrections from phase 3 from now on.
+- A new message or call from the customer supersedes the pending suggestions; suggestions expire; each belongs to the lead's owner by default.
+
+**Done when:** approving the same suggestion twice does nothing the second time, and a new customer message supersedes the pending ones.
+
+### 5.4 Switches and autonomy settings
+
+- The two workspace switches: approve everything, on by default; pause, with a reason, letting a call in progress finish. The autonomy setting per action type, with the rows that are fixed at "always a person". Both enforced in the action checks.
+- Settle what approve-everything covers, which the screens spec lists as an open point.
+
+**Done when:** with approve-everything on, nothing the AI proposes reaches a customer or changes a record until a person approves it.
+
+### 5.5 Lead briefs
+
+- The brief is rewritten after a change, marked stale when something changes after it was written, and included in the next call's context.
+
+**Done when:** journey step 7 passes: the follow-up call's context includes whether the brochure arrived and what the customer asked before.
+
+### 5.6 Evaluation
+
+- A set of synthetic test calls, each with the summary, observations and suggestions a careful person would produce. Code checks for exact values and evidence links; a model grader for summary quality, checked against human judgement; a runner used on demand that reports its cost.
+
+**Done when:** the real model passes the bar set for this set.
+
+**Phase 5 checkpoint:** after a test call the summary, preferences and suggestions appear, and the evaluation passes.
+
+## Phase 6: assistant, drafts and monitors
+
+### 6.1 Tools and the assistant
+
+- The tool registry from the backend plan: read tools and propose tools, with the workspace and user taken from the server. Assistant threads with streamed answers; a proposed change is confirmed through `POST /actions`.
+
+### 6.2 Classification and reply drafts
+
+- Incoming messages classified by fixed rules first, then by the model with a confidence floor. An unavailable, failed or unsure result is "indeterminate" and blocks anything automatic.
+- Reply drafts as suggestions, grounded in the published facts and naming their source.
+
+### 6.3 Follow-ups and the daily plan
+
+- Follow-up rules, AI calls due, the guard that turns a long-overdue follow-up into a suggestion, the daily plan, and the monitor for promises nobody has kept.
+
+### 6.4 Fatigue, dispatch and notifications
+
+- The per-customer limits and automatic holds, AI dispatch for a lead, the rules by which the AI steps back when a person takes over, notifications and push devices.
+
+### 6.5 Reports
+
+- The funnel, activity and AI reports, leaving out simulated data.
+
+**Phase 6 checkpoint:** a salesperson's day as the screens spec describes it can be run through API tests: the morning plan, tasks, due AI calls, inbox drafts, and approvals.
+
+## Phase 7: hardening and MCP
+
+- An MCP server over the same tool registry, using OAuth and each user's own permissions.
+- Rate limits and quotas; retention and deletion for each kind of data; backups with a tested restore; tracing.
+- Load tests for the CRM API, and for the voice side by replaying recorded calls together, to measure how many calls one machine carries before replies slow down.
+- The delivery-plan scenarios P01 to P20 that apply to the backend.
+
+**Phase 7 checkpoint:** those scenarios pass against the backend, and the restore and deletion tests pass.
+
+## Tables by phase
+
+| Phase | Tables |
+|---|---|
+| 1 | `tenants`, `users`, `memberships`, `sessions`, `api_tokens`, `user_tokens`, `audit_events`, `files`, `jobs`, `events`, `idempotency_keys` |
+| 2 | `projects`, `project_versions`, `reconfirmations`, `playbook_versions`, `materials`, `material_versions`, `contacts`, `contact_points`, `consents`, `suppressions`, `enquiries`, `imports`, `pipelines`, `pipeline_stages`, `opportunities`, `lost_reasons`, `stage_changes`, `observations`, `tasks`, `appointments`, `notes`, `tags`, `taggings`, `contact_stats`, `action_requests` |
+| 3 | `conversations`, `turns`, `conversation_events` |
+| 4 | `messages`, `message_status_events`, `webhook_events`, `channel_accounts`, `whatsapp_templates`, `ad_sources`, `thread_reads` |
+| 5 | `agent_runs`, `agent_steps`, `suggestions`, `interventions`, `ai_switches`, `autonomy_policies`, `briefs`, `summaries` |
+| 6 | `copilot_threads`, `copilot_messages`, `followup_rules`, `ai_dispatch`, `notifications`, `push_devices` |
+
+That is all 60 tables in the schema: the 59 from before, plus `idempotency_keys`.
+
+## Changes to the other specifications found while planning
+
+| Change | Where it is recorded |
+|---|---|
+| The `idempotency_keys` table. The conventions require replaying a repeated write, and nothing stored the first response | Added to [crm-schema.md](crm-schema.md) |
+| `action_requests` arrives in phase 2, because confirming a visit records a message before WhatsApp exists | This plan |
+| Journey steps 8, 9 and 10 pass at the end of phase 4, and step 7 in phase 5. The backend plan had the journey completing in phase 6 | [crm-backend.md](crm-backend.md#development-phases) updated |
+| A corrected call outcome is recorded in `events` and `audit_events` until phase 5 adds `interventions` | This plan |
+| The worker's token for one conversation is signed and needs no table; its heartbeat uses an `api_tokens` row | This plan; consistent with [crm-api.md](crm-api.md#voice-worker-api) |
+
+## Open points to settle during the build
+
+| Point | Settle in | Proposed |
+|---|---|---|
+| What approve-everything covers | Phase 5 | The call summary and the lead brief are written regardless; anything that changes a record or reaches a customer waits |
+| Whether a salesperson sees other people's leads | Phase 1 | Yes, read only |
+| How invitation and reset links reach people | Phase 1 | An admin passes the link on, until the backend can send email |
+| Revoking a published version | Phase 2 | Add the route when a wrong fact is first published in testing |
+| Rupees or dollars for AI cost | Phase 5 | Dollars, until a conversion rate has a home in the settings |
+
+The immediate next task is 0.1.

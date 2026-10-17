@@ -13,6 +13,11 @@ Status: proposed architecture, 2026-09-26. Only the [browser voice plane](browse
 7. [Browser prototype task plan](browser-prototype-plan.md): the next milestone's ordered tasks and completion criteria.
 8. [Policy plane](policy-plane.md): proposed tenant policy and multi-project knowledge architecture, with a worked example.
 9. [Call script](call-script.md): Call 1 (introduction and brochure) and Call 2 (follow-up and site visit), line by line.
+10. [CRM backend plan](crm-backend.md): proposed schema, API, voice-agent connection, agent layer, and build phases for the CRM backend.
+11. [CRM schema](crm-schema.md): every proposed table and column behind the backend plan.
+12. [CRM API](crm-api.md): every proposed route, who may call it, the live-stream events, the error codes, the voice worker's routes and the webhooks.
+13. [CRM screens](crm-ui.md): the eleven screens drawn to check the backend, what each shows, where its data comes from and what each control calls. Images and the Figma link are in [docs/design/crm-screens](../design/crm-screens/README.md).
+14. [CRM build plan](crm-build-plan.md): the order to build the CRM backend in, task by task, with what each task must prove and which tables each phase creates.
 
 ## Product objective
 

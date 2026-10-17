@@ -23,6 +23,8 @@ Paths below are relative to `../sales-agent`. The audit's abbreviated knowledge 
 | `sw-agent/config.py:300-315,360-375` | Barge-in defaults off; telephony hard-disabled | Do not inherit these runtime defaults |
 | `sw-agent/agent.py:1038-1078,3270-3295` | Interruption checked before/after engine call; inbound queue skipped while TTS active when barge-in disabled | Require end-to-end cancellation and full-duplex input in new design |
 
+A second read-only review on 2026-10-12 covered `whatsapp-bot/backend` for the CRM backend: its `specs/` notes, `server-requirements.md`, `server-todo.md`, `known-issues.md`, and the outline of `helpers/supervised-execution.js`, `helpers/agent-automation.js` and `routes/transports/whatsapp/`. What was adopted and what was not is recorded in [crm-backend.md](crm-backend.md#lessons-from-the-earlier-backend). Nothing was copied.
+
 ## Mismatches and classification
 
 Classification: **missing/incomplete contracts for the new domain**, with **reference behavior incompatible with the target**. This is a new project architecture task, not an established frontend or backend regression. There are no implementation files or scenario tests in this repository yet.
