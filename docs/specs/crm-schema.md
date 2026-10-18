@@ -7,7 +7,7 @@ Status: proposed, 2026-10-12. Nothing is implemented. This is the column-level d
 - Every table has `id uuid` as its primary key and `created_at timestamptz`. They are not repeated below.
 - Every table except `users` and `sessions` has `tenant_id uuid not null`, is covered by a row-level security policy on it, and includes it in its foreign keys and unique indexes. It is not repeated below.
 - A table marked **edited** also has `updated_at timestamptz` and `revision int`; an update must state the revision it expects.
-- A table marked **append-only** is never updated or deleted from in normal operation.
+- A table marked **append-only** is never updated or deleted from in normal operation. The database enforces it: the application role has no `UPDATE` or `DELETE` right on these tables, and the few marked "apart from …" have a trigger that allows only the columns named.
 - A table marked **derived** can be rebuilt from other tables.
 - Times are `timestamptz` in UTC. Money is `bigint` paise. Phone numbers are `text` in E.164. Flexible content is `jsonb`.
 - A column ending `_id` references the table it names. `actor_type` with `actor_id` names who did something: `user` (a user id), `ai` (an agent run id, or a conversation id for the voice agent), `automation` (a rule id) or `system`.
@@ -48,7 +48,10 @@ tenants                    one business workspace                         edited
   timezone           text         for example Asia/Kolkata
   status             text         active | suspended
   settings           jsonb        working hours, retention periods, limits per customer
-                                  (contacts a day, call attempts a day, hold after unanswered calls)
+                                  (contacts a day, call attempts a day, hold after unanswered calls),
+                                  the default owner of new leads, calling hours and days, holidays,
+                                  calls a day for the workspace, and whether calls may be dispatched
+                                  at all (the kill switch)
 
 users                      a person who signs in; not tied to one tenant  edited
   email              citext       unique
@@ -194,8 +197,10 @@ contacts                   one person                                     edited
 
 contact_points             a way to reach a contact
   contact_id         uuid
-  kind               text         phone | whatsapp | email
-  value              text         E.164 number or address; unique (tenant_id, kind, value)
+  kind               text         phone | whatsapp | whatsapp_user | email
+  value              text         E.164 number, email address, or for whatsapp_user Meta's
+                                  business-scoped user id (BSUID), which arrives even when the
+                                  customer hides their number; unique (tenant_id, kind, value)
   is_primary         boolean
   verified_at        timestamptz  for example when the caller confirmed their WhatsApp number
 
@@ -315,7 +320,9 @@ observations               one thing learned about a customer             append
 
 tasks                      work for a person                              edited
   type               text         callback | confirm_visit | answer_query | failed_delivery |
-                                  ai_call_due | general
+                                  ai_call_due | identity_review | general
+                                  (identity_review: a WhatsApp user id and a phone number that
+                                  may be the same person, waiting for a person to merge them)
   title              text
   detail             text
   contact_id         uuid
@@ -419,6 +426,8 @@ turns                      one thing said in a call                       append
   complete           boolean      false when it was cut off
   interrupted        boolean
   origin             text         scripted | model | human
+  fallback_reason    text         set when a model's turn was replaced by a safe line: missing_json,
+                                  invalid_json, schema_failed, disallowed_action, too_long, timeout
   metrics            jsonb        timings for this turn
 
 conversation_events        what the voice engine reported                 append-only
@@ -593,6 +602,9 @@ agent_runs                 one piece of AI work
   conversation_id    uuid
   user_id            uuid         for the copilot
   status             text         running | completed | failed | cancelled
+  mode               text         live | shadow (a shadow run is stored and compared with the live
+                                  run for the same trigger, and never creates a suggestion or action)
+  compared_run_id    uuid         for a shadow run, the live run it shadows
   model              text
   prompt_version     text
   input_tokens       int
@@ -667,6 +679,8 @@ autonomy_policies          how far the AI may go, per kind of action      edited
 
 ai_switches                the two workspace-wide switches                edited
   approve_everything boolean      true by default; overrides autonomy_policies
+  shadow_versions    jsonb        per agent, a candidate prompt or model version run in shadow
+                                  beside the live one
   paused             boolean
   pause_reason       text
   changed_by         uuid         user

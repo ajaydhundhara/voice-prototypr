@@ -41,6 +41,9 @@ All four come from `GET /me/badges` and are replaced whenever `badges.changed` a
 - **Anything the AI produced is marked.** Every learned value carries its source ("Customer said", "AI inferred", "Confirmed on call"). Summaries, briefs, drafts and suggestions carry an AI label.
 - **Nothing the AI drafts is sent until a person presses the button.** A draft reply, a proposed message and a proposed stage change are all suggestions until approved.
 - **Text is shown as it was said.** Customer speech and agent lines mix Devanagari and Latin script. The mockups use Inter, which has no Devanagari letters, so the app needs a font that covers both.
+- **Fonts are served by the app itself.** Including the Devanagari one. An earlier app's login page went blank whenever Google Fonts could not be reached.
+- **The stream reconnects calmly.** Retries back off to at most 30 seconds, pause while the browser is offline, and the stream is rebuilt after a tab has been hidden for 5 minutes. Updates to the same record that arrive within 100 ms are applied once.
+- **A review mode for managers.** The same screens with every control that writes or sends hidden, for auditing what the AI did without risk of acting.
 - **Every list has four states.** Loading, empty (with what to do next), failed (with a retry), and loaded. A record that changed under an open form is reported with the server's current version, not overwritten.
 
 **Label colours.** Six tones are used, and each means one thing everywhere:

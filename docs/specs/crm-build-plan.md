@@ -1,6 +1,6 @@
 # CRM Backend: Build Plan
 
-Status: in progress. Task 0.1: decisions recorded on 2026-10-17; the WhatsApp test account is still to be set up. This is the order in which to build the backend described in the [CRM backend plan](crm-backend.md), broken into tasks that each end in a check. What to build is defined elsewhere: tables in [crm-schema.md](crm-schema.md), routes in [crm-api.md](crm-api.md), screens in [crm-ui.md](crm-ui.md). This file adds the sequence, the setup, what each task must prove, and the few things the specifications were missing.
+Status: in progress. Task 0.2 is done. Task 0.1 waits only on the WhatsApp test account; nothing in phase 1 needs it. This is the order in which to build the backend described in the [CRM backend plan](crm-backend.md), broken into tasks that each end in a check. What to build is defined elsewhere: tables in [crm-schema.md](crm-schema.md), routes in [crm-api.md](crm-api.md), screens in [crm-ui.md](crm-ui.md). This file adds the sequence, the setup, what each task must prove, and the few things the specifications were missing.
 
 ## Outcome
 
@@ -89,6 +89,8 @@ Status: decisions recorded on 2026-10-17. The WhatsApp developer app is waiting 
 
 **Done when:** the module runs and each step fails because a route does not exist yet, not because of a fixture error.
 
+Status: done on 2026-10-17. The kit is in `tests/crm/journey/`; it reaches the backend through one hook, `crm.testing.backend`, whose contract is written in `tests/crm/journey/backend.py`. The 13 tests cover the ten steps, the failed-brochure branch of step 5, both halves of step 10, and the second way in from a Click-to-WhatsApp ad. Each is marked to fail only with `JourneyIncomplete`, so a bug in the kit or a crash in the backend fails the run, and the summary after each run lists where every unfinished step stops. Today every step stops because the `crm` package does not exist; a kit test runs every step against a backend with no routes and shows each stopping at the first route it needs, `POST /v1/auth/login`. The kit's own 15 tests pass.
+
 ## Phase 1: foundation
 
 ### 1.1 Package and settings
@@ -96,22 +98,25 @@ Status: decisions recorded on 2026-10-17. The WhatsApp developer app is waiting 
 - `src/crm/`: `api.py` (the application), `worker.py` (the job runner), `settings.py` (settings prefixed `CRM_`), `db.py`, and one package per module: identity, catalog, crm, conversations, actions, channels, agents, platform.
 - Add SQLAlchemy, Alembic, psycopg, argon2-cffi and python-multipart to `requirements.in` and regenerate the lock; later phases add their own dependencies the same way.
 - Include `crm*` in the package list in `pyproject.toml`. Add `scripts/run-crm-api` and `scripts/run-crm-worker`, and the new settings to `.env.example` as placeholders.
+- Settings fail closed: the API and the job worker refuse to start when a secret they need is missing, and name it. No check is skipped because a token is unset.
+- `crm/testing.py` with the `backend` hook the journey test opens, following the contract in `tests/crm/journey/backend.py`. Task 1.5 fills in `create_workspace` and task 1.7 `run_pending_jobs`.
 
-**Done when:** `GET /health` reports whether the database is reachable, and `ruff` and the whole test suite pass.
+**Done when:** `GET /health` reports whether the database is reachable; starting without a required secret stops with a message naming it; `ruff` and the whole test suite pass.
 
 ### 1.2 Database, roles and migrations
 
 - `scripts/crm-db` creates two roles and the development and test databases, with the `citext` and `pg_trgm` extensions. One role owns the tables and runs migrations; the application role owns nothing and cannot bypass row-level security.
 - Alembic in `migrations/`, run as the owner.
-- A test fixture builds the test database from the migrations once per run and empties the tables between tests.
+- A test fixture builds the test database from the migrations once per run and empties the tables between tests. Before touching anything it checks that it is connected to the test database by name, and stops otherwise.
 
-**Done when:** an empty database migrates to the latest version, and the application role can neither create a table nor turn row-level security off.
+**Done when:** an empty database migrates to the latest version; the application role can neither create a table nor turn row-level security off; pointing the tests at the development database stops them before anything is emptied.
 
 ### 1.3 Workspace isolation
 
 - A migration helper for business tables: `tenant_id`, foreign keys that include it, row-level security enabled and forced, and one policy with both `USING` and `WITH CHECK` on the current workspace setting.
 - Each request runs in one transaction that first calls `set_config('app.tenant_id', …, true)` with the workspace from the session. Nothing else sets it; the job worker sets it for each job.
 - A test that finds every table with a `tenant_id` column and fails if it has no forced policy.
+- A second migration helper for append-only tables: no `UPDATE` or `DELETE` right for the application role, or a trigger that allows only the named columns where the schema says "apart from …". A test fails for any table marked append-only in the schema that lacks it.
 
 **Done when:** with two seeded workspaces, plain SQL as the application role sees only the current workspace's rows, and writing a row for the other workspace fails.
 
@@ -231,7 +236,8 @@ Status: decisions recorded on 2026-10-17. The WhatsApp developer app is waiting 
 
 ### 3.2 Start a call
 
-- `GET /opportunities/{id}/call-options` with every blocking reason.
+- `GET /opportunities/{id}/call-options` with every blocking reason, including the workspace's calling hours and holidays, its daily call limit and its kill switch.
+- The same checks run again immediately before the dispatch, with the pause switch, so a call queued before a pause or a holiday is not placed.
 - `POST /opportunities/{id}/calls`: the same checks; a conversation with its pinned versions; a signed token for that conversation, which needs no table; a LiveKit room; and a worker dispatch carrying the conversation id and token. The response holds the join details for the customer-side browser.
 
 **Done when:** each blocking reason has a test, and a second start while a call is live returns `CALL_IN_PROGRESS`.
@@ -239,13 +245,14 @@ Status: decisions recorded on 2026-10-17. The WhatsApp developer app is waiting 
 ### 3.3 The worker's internal routes
 
 - Context; events, stored by sequence number with repeats ignored; actions, stored as action requests; the end, which records the outcome, sets the first-contact time, moves a new lead to Contacted after its first two-way call, and emits `conversation.ended`.
-- The heartbeat, using the worker's own service credential from `api_tokens`.
+- The heartbeat, authenticated with the voice worker's service secret from the settings, as the browser harness's internal secret works today. A worker serves every workspace, so the secret belongs to no workspace.
 
 **Done when:** in contract tests with the fake engine, a whole scripted call is stored with its turns in order; resending any batch changes nothing; a token for one conversation is refused on another.
 
 ### 3.4 Switch the worker
 
 - A CRM mode for the worker: the dispatch names a conversation; the worker fetches its context, posts events in small batches in the background with short timeouts, keeps writing its `.calls` record and sends what was missed once the backend answers again, and posts its actions and the end.
+- When the reply model's turn is rejected and a safe line is spoken instead, the turn carries the reason: missing or invalid JSON, a schema failure, a disallowed action, too long, or a timeout.
 - The file mode stays for development (`PROJECT_DIR`), chosen by a setting.
 
 **Done when:** stopping the CRM API in the middle of a call does not interrupt the call, and once the API is back the whole transcript is stored.
@@ -262,6 +269,12 @@ Status: decisions recorded on 2026-10-17. The WhatsApp developer app is waiting 
 - The browser harness page gets a join mode: it opens the join link from the start-call response, so a tester can answer as the customer.
 
 **Done when:** a tester answers a Grandstand call started from the CRM; the transcript and outcome appear on the lead's timeline; and, checked by ear, the agent can say where the enquiry came from.
+
+### 3.7 Investigation commands
+
+- Read-only commands beside today's `python -m voice_plane.calls`: one call with its turns, events and actions; one contact's history; and a database query. They connect as a read-only role, in read-only transactions with a statement timeout.
+
+**Done when:** each command answers against the development database, and an attempt to write through any of them fails.
 
 **Phase 3 checkpoint:** a browser call started from a lead appears as a conversation with its transcript and outcome, and an outage of the backend does not interrupt the call.
 
@@ -297,11 +310,12 @@ Status: decisions recorded on 2026-10-17. The WhatsApp developer app is waiting 
 
 ### 4.5 Incoming messages and advertisements
 
-- Contacts found or created by number; inbox threads; read state; the messaging window kept in `contact_stats`.
+- Contacts found or created by the sender's business-scoped user id (BSUID) and, when the payload has one, the number; inbox threads; read state; the messaging window kept in `contact_stats`. Check Meta's current webhook reference for the field names, and update the fake WhatsApp in the journey kit to send the id.
+- When the id and the number point at different contacts, an identity review task is created; a person merges them with `POST /contacts/{id}/merge`. Nothing merges on its own.
 - Click-to-WhatsApp referrals create the ad source and the enquiry; the lead waits without a project until someone assigns the ad.
 - An opt-out keyword suppresses the contact at once. This is a fixed rule; the model-based classifier comes in phase 6.
 
-**Done when:** a first message from an unknown number through an unassigned ad becomes a lead labelled "Ad not mapped", and assigning the ad completes its enquiry.
+**Done when:** a first message from an unknown number through an unassigned ad becomes a lead labelled "Ad not mapped", and assigning the ad completes its enquiry; a customer known only by their WhatsApp user id can be replied to; an id and a number that disagree produce a review task, not a merge.
 
 ### 4.6 Delivery outcomes
 
@@ -317,8 +331,10 @@ Status: decisions recorded on 2026-10-17. The WhatsApp developer app is waiting 
 
 - One interface, the chosen provider behind it, and a fake for tests. Prompts kept as versioned files in the repository; structured output for everything that becomes data; the fixed instructions cached.
 - Every run and every step recorded with the model, prompt version, tokens and cost.
+- Shadow runs: an agent can have a candidate prompt or model version that runs beside the live one for the same trigger. Its output is stored and compared with the live run, it never creates a suggestion or action, and an error in it changes nothing.
+- A prompt in use changes only through a new version file, never in place.
 
-**Done when:** any suggestion can be traced to the exact prompt version and model output that produced it.
+**Done when:** any suggestion can be traced to the exact prompt version and model output that produced it, and a shadow version's runs can be listed with how often they agreed with the live one and with what people approved.
 
 ### 5.2 Post-call workflow
 
@@ -349,6 +365,9 @@ Status: decisions recorded on 2026-10-17. The WhatsApp developer app is waiting 
 ### 5.6 Evaluation
 
 - A set of synthetic test calls, each with the summary, observations and suggestions a careful person would produce. Code checks for exact values and evidence links; a model grader for summary quality, checked against human judgement; a runner used on demand that reports its cost.
+- Each case is cut at a point in time, and decisions are judged only on what was known by then.
+- Besides exact values, the runner reports sales behaviour: chasing too hard or too little, repeated actions, looping, closing too early, a missed handoff. Each assertion is a hard failure or a warning. One command compares two runs.
+- Interventions captured in the inbox can be exported as new cases.
 
 **Done when:** the real model passes the bar set for this set.
 
@@ -384,9 +403,27 @@ Status: decisions recorded on 2026-10-17. The WhatsApp developer app is waiting 
 - An MCP server over the same tool registry, using OAuth and each user's own permissions.
 - Rate limits and quotas; retention and deletion for each kind of data; backups with a tested restore; tracing.
 - Load tests for the CRM API, and for the voice side by replaying recorded calls together, to measure how many calls one machine carries before replies slow down.
+- Fair dispatch: when calls from several workspaces wait for the voice machines, they are taken from the workspaces in turn, and the length of one workspace's queue never gives it more turns.
+- Running on the Mac Studio machines: one launchd job for each model server and for the CRM processes; a model server that is switched off exits cleanly so launchd does not restart it; and a profile check that refuses to start production settings on a development machine, or the reverse.
 - The delivery-plan scenarios P01 to P20 that apply to the backend.
 
 **Phase 7 checkpoint:** those scenarios pass against the backend, and the restore and deletion tests pass.
+
+## Alongside the phases: the voice agent
+
+Two changes to the voice agent, independent of the CRM. Decide each from recorded calls, reviewed with `python -m voice_plane.calls`, as with earlier fixes.
+
+### V.1 A shorter silence wait where a short answer is expected
+
+- The silence that ends a turn is a fixed 600 ms today. Where the script expects a short answer (a yes or no, a day), end the turn after about 300 ms, and accept short answers such as "हां".
+
+**Done when:** on recorded and replayed calls, reply time on those turns falls, and no caller is cut off in the middle of a sentence.
+
+### V.2 Re-prompt a silent caller
+
+- After about 4 seconds without speech, the agent says a short nudge from the call script. The same line is not repeated twice in a row, and after two silent or unintelligible turns the call ends politely with an outcome that says so.
+
+**Done when:** a test call left silent hears the nudge and then a polite close, and the outcome is recorded.
 
 ## Tables by phase
 
@@ -409,7 +446,10 @@ That is all 60 tables in the schema: the 59 from before, plus `idempotency_keys`
 | `action_requests` arrives in phase 2, because confirming a visit records a message before WhatsApp exists | This plan |
 | Journey steps 8, 9 and 10 pass at the end of phase 4, and step 7 in phase 5. The backend plan had the journey completing in phase 6 | [crm-backend.md](crm-backend.md#development-phases) updated |
 | A corrected call outcome is recorded in `events` and `audit_events` until phase 5 adds `interventions` | This plan |
-| The worker's token for one conversation is signed and needs no table; its heartbeat uses an `api_tokens` row | This plan; consistent with [crm-api.md](crm-api.md#voice-worker-api) |
+| The worker's token for one conversation is signed and needs no table; its heartbeat uses a service secret from the settings, since a worker serves every workspace | This plan; consistent with [crm-api.md](crm-api.md#voice-worker-api) |
+| Concepts adopted from the 2026-10-18 review of the earlier systems' notes ([reference-review.md](reference-review.md)): failing closed on missing secrets, a guard on the test database, database-enforced append-only tables, call dispatch controls, fallback reasons, investigation commands, contacts by WhatsApp user id, shadow runs, evaluation metrics, fair dispatch and launchd jobs | Tasks 1.1, 1.2, 1.3, 3.2, 3.4, 3.7, 4.5, 5.1, 5.6 and 7, and V.1 and V.2; [crm-backend.md](crm-backend.md), [crm-schema.md](crm-schema.md), [crm-api.md](crm-api.md), [crm-ui.md](crm-ui.md) |
+| Connecting a WhatsApp number had no route, and nothing set which template is used for what. Found while writing the journey test | `POST /channel-accounts` and `PATCH /whatsapp/templates/{id}` added to [crm-api.md](crm-api.md#chat) and the backend plan |
+| The default owner of new leads needed a home | A key in `tenants.settings`, noted in [crm-schema.md](crm-schema.md) |
 
 ## Open points to settle during the build
 

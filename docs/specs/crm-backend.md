@@ -72,6 +72,9 @@ Stack: Python 3.11+, FastAPI and Pydantic (already used), SQLAlchemy 2 with Alem
 - **Simulated data is marked.** Test and simulated messages and calls carry a flag and are left out of messaging windows, counters and reports. Outside production, messages go only to numbers on an allowlist.
 - **Settings are data.** Switches such as approval mode and pause live in the database with who changed them and why, not in environment flags or process memory.
 - **Who did it.** Every change records an actor: a user, the AI (with conversation and turn, or agent run), or an automation rule.
+- **History cannot be rewritten.** Append-only tables are enforced by the database: the application role cannot update or delete them.
+- **Fail closed.** A process refuses to start when a secret it needs is missing. No check is skipped because a token is unset, and nothing falls back to an unencrypted connection.
+- **A WhatsApp customer is not always a phone number.** Meta is letting users hide their number, and every message webhook carries a business-scoped user id (BSUID). A contact can be reached by that id alone; when a number later turns up that may belong to the same person, a person reviews the merge.
 
 ## Database schema
 
@@ -175,7 +178,7 @@ The main endpoints, all under `/v1` unless shown otherwise. This table is the su
 | Pipeline | `GET /pipelines`, `PUT /pipelines/{id}/stages`, `GET/POST /opportunities`, `GET /opportunities/counts` (per stage, for the board), `GET/PATCH /opportunities/{id}`, `POST /opportunities/{id}/stage`, `GET /opportunities/{id}/call-options` (which call types may start now and, if none, why), `GET/PUT /lost-reasons` |
 | Tasks and visits | `GET/POST /tasks`, `PATCH /tasks/{id}`, `GET/POST /appointments`, `POST /appointments/{id}/confirm`, `.../complete`, `.../cancel` |
 | Calls | `POST /opportunities/{id}/calls` (start an AI call), `GET /conversations`, `GET /conversations/{id}`, `GET /conversations/{id}/stream` (live), later `.../takeover` and `.../release`, `GET /calls/due`, `POST /conversations` (log a call a person made themselves), `PATCH /conversations/{id}` (correct the outcome), `POST /conversations/{id}/end` |
-| Chat | `GET /contacts/{id}/messages`, `POST /contacts/{id}/messages`, `GET /inbox/threads`, `POST /messages/{id}/retry`, `GET /channel-accounts`, `GET /whatsapp/templates`, `POST /whatsapp/templates/sync` |
+| Chat | `GET /contacts/{id}/messages`, `POST /contacts/{id}/messages`, `GET /inbox/threads`, `POST /messages/{id}/retry`, `GET/POST /channel-accounts`, `GET /whatsapp/templates`, `PATCH /whatsapp/templates/{id}`, `POST /whatsapp/templates/sync` |
 | Actions | `POST /actions`, `GET /actions`, `GET /actions/{id}`, `POST /actions/{id}/cancel` |
 | Agent layer | `GET /suggestions`, `POST /suggestions/{id}/approve`, `.../edit`, `.../reject` (with a reason label), `POST /copilot/threads`, `GET /copilot/threads/{id}`, `POST /copilot/threads/{id}/messages` (streamed), `GET /agent-runs/{id}`, `GET/PUT /autonomy-policies`, `GET/PUT /ai/switches` (approve everything, pause), `PUT /opportunities/{id}/ai-dispatch`, `GET /contacts/{id}/replay` (everything needed to review one contact's history in one response), `GET/POST/PATCH /followup-rules` |
 | Live updates | `GET /stream`: server-sent events for the signed-in user |
@@ -190,6 +193,8 @@ The main endpoints, all under `/v1` unless shown otherwise. This table is the su
 3. During the call the worker posts turns and events in small numbered batches. The backend stores them and pushes them to anyone watching.
 4. When a line that promises something is spoken, the worker posts an action request with an idempotency key. The backend decides and queues it; the call does not wait.
 5. At the end the worker posts the outcome. The backend closes the conversation and emits `conversation.ended`, which starts the post-call work below.
+
+Before a call is dispatched, and again just before it is placed, the backend checks the workspace's calling hours and holidays, its daily call limit, the kill switch, and whether AI activity is paused. When several workspaces share the voice machines, calls waiting to be placed are taken from the workspaces in turn, so a workspace with a long queue cannot crowd out the others.
 
 Two rules protect call quality. No backend request sits on the audio path: all are asynchronous with short timeouts. If the backend cannot be reached, the worker keeps the call going, buffers events to its local record as it does today, and replays them afterwards.
 
@@ -235,10 +240,12 @@ Most of the CRM and sales sources are vendor-written; they are listed at the end
 - **"Unsure" is an answer, and it blocks autonomous action.** Incoming messages are classified by fixed rules where they suffice (an opt-out keyword), otherwise by a model with a confidence floor. If the model is unavailable, fails or is under the floor, the result is "indeterminate", nothing runs on its own, and a person decides. A call may end with that outcome too.
 - **Suggestions go stale.** A new customer message or call supersedes pending suggestions built on the old context.
 - **Tools, few and task-shaped.** Reading: `search_contacts`, `get_opportunity_brief`, `get_conversation`, `search_conversations`, `list_my_tasks`, `get_pipeline_snapshot`, `get_project_facts`, `get_message_thread`. Proposing: `propose_stage_change`, `propose_task`, `propose_appointment`, `draft_message`, `propose_observation`, `request_send_material`. The tenant and the user come from the server's context, never from the model's arguments. One registry serves the copilot now and the MCP server later.
+- **Changes run in shadow first.** A new prompt or model version for an agent runs beside the live one for the same triggers. Its output is stored and compared, never acted on, and an error in it changes nothing. It goes live only when its shadow record against what people approved is good enough.
+- **Every fallback has a reason.** When a model's turn is rejected (no JSON, invalid JSON, schema failure, a disallowed action, too long, a timeout) and a safe line is used instead, the reason is recorded on the turn or run, so fallbacks can be counted and reviewed.
 - **Every run is recorded.** `agent_runs` and `agent_steps` hold what was read, what was proposed, the model, the prompt version, tokens and cost, so a bad suggestion can be traced and replayed.
 - **Untrusted text is data.** Transcripts and customer messages are passed as quoted material, and no tool accepts a free-form recipient or address.
 - **Models.** The provider sits behind one small interface. The default proposed here is Claude through the official SDK: `claude-opus-5-5` for the copilot and post-call reasoning, with `claude-sonnet-5-5` or `claude-haiku-5-5` as lower-cost options for high-volume extraction if evaluation shows they hold up. Structured outputs give schema-valid extraction; the SDK's tool runner drives the copilot loop with a gate before each write; prompt caching covers the fixed instructions and tool list; the batch interface halves the cost of work that can wait, such as overnight re-checks. The voice reply model is separate and stays as it is.
-- **Evaluation.** A set of real test calls with the summary, extractions and suggestions a careful person would produce; code checks for exact values and evidence links; a model grader for summary quality, checked against human judgment; run on demand because each run costs money. No agent's autonomy is raised without it.
+- **Evaluation.** A set of real test calls with the summary, extractions and suggestions a careful person would produce; code checks for exact values and evidence links; a model grader for summary quality, checked against human judgment; run on demand because each run costs money. Each case is cut at a point in time, and a decision is judged only on what was known then. Besides exact values, the runner reports sales behaviour: chasing too hard or too little, repeating an action, looping, closing too early, missing a handoff. Each assertion is a hard failure or a warning, and one command compares two runs. No agent's autonomy is raised without it.
 
 ## Screen check
 
@@ -296,6 +303,13 @@ Adopted:
 | Paginate from the start, one timeline with one cursor, filters on the server, counters computed on the server, writes that return the record and push it to every session, server-confirmed read state, imports and bulk tagging done on the server with per-row results | `server-requirements.md`, `server-todo.md`: all found after the screens were built | Conventions, and the tags, read-state and import endpoints |
 | The agent signs in with its own short-lived credentials, separate from people | `policy_v1_decisions.md`, decision 8 | The conversation token for the worker |
 | Keep the WhatsApp provider behind an adapter and convert payloads to one shape at the edge | The Meta and reseller paths in `routes/transports/whatsapp/` | `channel_accounts.provider` |
+| AI policy changes rolled out as disabled, shadow or enabled, falling back to the current choice on error | `sw-agent` replay planner, through the 2026-10-18 notes in `Reverse Engineering/` | Shadow runs in the agent layer |
+| Evaluation metrics for sales behaviour and assertions graded by severity, on cases cut at a point in time | `sw-agent` corpus evaluator and replay invariants | The evaluation bullet above |
+| A reason code for every fallback from a model's turn | `sw-agent` turn response schema | `turns.fallback_reason` |
+| Immutability enforced in the database, and DB tests that check they are on the test database first | `whatsapp-bot` voice evidence triggers and DB tests | Conventions; build plan tasks 1.2 and 1.3 |
+| Calling hours, holidays, kill switches, a pause check before dialling, daily caps and fair dispatch | `sw-agent` call scheduler | How the voice agent connects |
+| Contacts identified by Meta's business-scoped user id, with a merge review | `whatsapp-bot` BSUID identity reviews | Conventions; `contact_points` |
+| Read-only investigation commands, and launchd jobs with a profile safety check | `sw-agent` `devctl` and `launchd/` | Build plan tasks 3.7 and 7 |
 | Two known defects worth not repeating: template button positions must use the button's original place, and the registration PIN must be stored encrypted | `known-issues.md` | Notes for the WhatsApp adapter |
 
 Deliberately not followed:

@@ -254,8 +254,10 @@ Only a person confirms a visit time. The AI may create a request and never a con
 | `POST /contacts/{id}/messages` | owner | Sends text, a template with its parameters, or a material. Must carry a `client_message_id`, so a retry from the browser is never a second message |
 | `POST /messages/{id}/retry` | owner | Tries a failed message again |
 | `GET /channel-accounts` | member | The workspace's WhatsApp number, provider and quality rating. Credentials are never returned |
+| `POST /channel-accounts` | admin | Connects a WhatsApp number: provider, phone number id, business account id, display number, and the credentials, which are stored encrypted |
 | `GET /whatsapp/templates` | member | Templates with their approval status and what each is used for |
 | `POST /whatsapp/templates/sync` | admin | Fetches the current template list and statuses from the provider |
+| `PATCH /whatsapp/templates/{id}` | admin | Sets what a template is used for, such as the brochure or a visit confirmation, so a send picks the right one |
 
 Before a message is handed to the provider, these are checked in order: the do-not-contact list, consent for the purpose, the messaging window (free text needs an open window; otherwise only an approved template), the material's approval, and, outside production, the list of allowed test numbers. The do-not-contact check runs again immediately before submission. The per-customer limits hold the AI; for a person they are shown and, as proposed, not enforced.
 
@@ -359,7 +361,7 @@ Returned by `GET /opportunities/{id}/call-options`.
 }
 ```
 
-The call types are the ones in the published call script; today those are `intro` and `follow-up`. When no call may start, `allowed` is empty and `blocked_for_all` gives one reason: `SUPPRESSED`, `LEAD_NOT_OPEN`, `NO_PROJECT`, `SOURCE_EXPIRED` (no published project or script version), `CALL_IN_PROGRESS`, `LIMIT_REACHED`, `AI_PAUSED`, `OUTSIDE_WORKING_HOURS` or `NO_WORKER`. `POST /opportunities/{id}/calls` runs the same checks and fails with the same code.
+The call types are the ones in the published call script; today those are `intro` and `follow-up`. When no call may start, `allowed` is empty and `blocked_for_all` gives one reason: `SUPPRESSED`, `LEAD_NOT_OPEN`, `NO_PROJECT`, `SOURCE_EXPIRED` (no published project or script version), `CALL_IN_PROGRESS`, `LIMIT_REACHED`, `AI_PAUSED`, `OUTSIDE_WORKING_HOURS` (outside the workspace's calling hours, or on a holiday), `DISPATCH_STOPPED` (the workspace's kill switch is on) or `NO_WORKER`. `POST /opportunities/{id}/calls` runs the same checks and fails with the same code.
 
 ### Timeline item
 
@@ -490,7 +492,7 @@ When a call is created the backend issues a token for that one conversation and 
 
 On each `POST`: check the provider's signature over the raw body; store the raw payload in `webhook_events` with a key that identifies duplicates; answer `200`; process it in the background worker. A payload whose signature fails is recorded as invalid and never processed. The phone number id in the payload finds the channel account, and through it the workspace.
 
-Processing an incoming message finds or creates the contact by number, stores the message, creates an enquiry when the message came from an advertisement, classifies it, and writes the events. Processing a status report adds a row to `message_status_events` and moves the message's status forward. A failure in a later step never loses the stored payload; a replay command reprocesses whatever has no processed time.
+Processing an incoming message finds or creates the contact by the sender's business-scoped user id and, when the payload has one, their number; when the two point at different contacts it creates an identity review task instead of guessing. It then stores the message, creates an enquiry when the message came from an advertisement, classifies it, and writes the events. Processing a status report adds a row to `message_status_events` and moves the message's status forward. A failure in a later step never loses the stored payload; a replay command reprocesses whatever has no processed time.
 
 ## Added while writing this spec
 
@@ -504,6 +506,7 @@ Writing the routes out one by one showed a few that the plan's summary table lac
 | `GET /me/plan`, `POST /me/plan/refresh` | The daily plan had a table and no route |
 | `GET /ai/switches`, `GET /tenants/current` | The switches and the limits could be changed but not read |
 | `GET /copilot/threads/{id}` | The assistant's conversation could not be reloaded |
+| `POST /channel-accounts`, `PATCH /whatsapp/templates/{id}` | Found while writing the journey test (build plan task 0.2): nothing connected a WhatsApp number or said which template sends the brochure |
 
 ## Left open
 
