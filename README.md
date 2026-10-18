@@ -173,6 +173,8 @@ Pass `--today YYYY-MM-DD` to see how prices behave on another date; prices and o
 .venv/bin/python -m pytest
 ```
 
+The CRM's first journey (`tests/crm/test_first_journey.py`) is marked to fail until the backend is built. After each run, a summary section lists where every unfinished step stops.
+
 ```bash
 .venv/bin/ruff check .
 ```
