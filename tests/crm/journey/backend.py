@@ -57,8 +57,15 @@ async def open_backend(**fakes) -> AsyncIterator[object]:
         yield backend
 
 
+def hook_method(backend, name: str, task: str):
+    """A method of the backend hook, which later tasks add one by one."""
+    method = getattr(backend, name, None)
+    check(method is not None, f"crm.testing's backend.{name} (task {task})")
+    return method
+
+
 async def create_workspace(backend, **details) -> Workspace:
-    created = await backend.create_workspace(**details)
+    created = await hook_method(backend, "create_workspace", "1.5")(**details)
     users = field(created, "users")
     return Workspace(id=str(field(created, "id")), users={k: str(v) for k, v in users.items()})
 

@@ -9,6 +9,8 @@ Status: proposed, 2026-10-12. Nothing is implemented. This is the column-level d
 - A table marked **edited** also has `updated_at timestamptz` and `revision int`; an update must state the revision it expects.
 - A table marked **append-only** is never updated or deleted from in normal operation. The database enforces it: the application role has no `UPDATE` or `DELETE` right on these tables, and the few marked "apart from …" have a trigger that allows only the columns named.
 - A table marked **derived** can be rebuilt from other tables.
+- `users` and `sessions` are not covered by row security: a person belongs to several workspaces, and a session is found by its cookie before the workspace is known. They are read only through the identity module, which always goes through `memberships`.
+- Five lookups must work before a workspace is named, or across all of them: a person's memberships at sign-in, a one-time link by its token, a workspace by its slug, and leasing and failing jobs. Each is a narrow `SECURITY DEFINER` function (`crm_login_memberships`, `crm_user_token`, `crm_tenant_id_by_slug`, `crm_lease_jobs`, `crm_fail_exhausted_jobs`) owned by `crm_definer`, a role that cannot sign in and alone may bypass row security.
 - Times are `timestamptz` in UTC. Money is `bigint` paise. Phone numbers are `text` in E.164. Flexible content is `jsonb`.
 - A column ending `_id` references the table it names. `actor_type` with `actor_id` names who did something: `user` (a user id), `ai` (an agent run id, or a conversation id for the voice agent), `automation` (a rule id) or `system`.
 - A status column is `text` with a check constraint listing the values shown.
@@ -181,6 +183,7 @@ files                      a stored object
   content_type       text
   size_bytes         bigint
   sha256             text
+  purpose            text         material | import | media: decides the allowed types and size
   created_by         uuid
 ```
 
@@ -549,6 +552,7 @@ jobs                       background work, including the outbox
   max_attempts       int
   last_error         text
   done_at            timestamptz
+  failed_at          timestamptz  set when the last attempt failed; the job is not run again
 
 idempotency_keys           a write that may be sent twice, and its first answer
   key                text         the Idempotency-Key header
@@ -564,6 +568,7 @@ idempotency_keys           a write that may be sent twice, and its first answer
                                   unique (tenant_id, actor_id, key)
 
 events                     the one history                                append-only
+  position           bigint       identity; orders the history for the live stream's replay
   contact_id         uuid         empty for events that concern no contact
   opportunity_id     uuid
   conversation_id    uuid

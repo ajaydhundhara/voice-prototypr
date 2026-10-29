@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# CRM API on 127.0.0.1:8100 (CRM_PORT). Refuses to start until its CRM_* settings are valid.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export PYTHONPATH="src${PYTHONPATH:+:${PYTHONPATH}}"
+exec .venv/bin/python -m crm.api

@@ -17,3 +17,5 @@ voices/*
 !voices/README.md
 .cache/
 .calls/
+.run/
+.crm-files/

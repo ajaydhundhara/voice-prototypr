@@ -8,3 +8,8 @@ livekit-api==1.2.1
 livekit-agents==1.8.3
 livekit-plugins-silero==1.8.3
 psutil==7.2.2
+SQLAlchemy[asyncio]==2.1.5
+alembic==1.20.0
+psycopg[binary]==3.3.6
+argon2-cffi==25.1.0
+python-multipart==0.0.32

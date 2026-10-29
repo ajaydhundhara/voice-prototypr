@@ -1,6 +1,6 @@
 # CRM Backend: Build Plan
 
-Status: in progress. Task 0.2 is done. Task 0.1 waits only on the WhatsApp test account; nothing in phase 1 needs it. This is the order in which to build the backend described in the [CRM backend plan](crm-backend.md), broken into tasks that each end in a check. What to build is defined elsewhere: tables in [crm-schema.md](crm-schema.md), routes in [crm-api.md](crm-api.md), screens in [crm-ui.md](crm-ui.md). This file adds the sequence, the setup, what each task must prove, and the few things the specifications were missing.
+Status: in progress. Phase 1 is built (tasks 1.1 to 1.9, coded and tested 2026-10-26, not yet reviewed). Task 0.1 waits only on the WhatsApp test account. Next is phase 2. This is the order in which to build the backend described in the [CRM backend plan](crm-backend.md), broken into tasks that each end in a check. What to build is defined elsewhere: tables in [crm-schema.md](crm-schema.md), routes in [crm-api.md](crm-api.md), screens in [crm-ui.md](crm-ui.md). This file adds the sequence, the setup, what each task must prove, and the few things the specifications were missing.
 
 ## Outcome
 
@@ -103,6 +103,8 @@ Status: done on 2026-10-17. The kit is in `tests/crm/journey/`; it reaches the b
 
 **Done when:** `GET /health` reports whether the database is reachable; starting without a required secret stops with a message naming it; `ruff` and the whole test suite pass.
 
+Status: done on 2026-10-18. `src/crm/` has `settings.py`, `db.py`, `api.py` and the test hook `testing.py`; `scripts/run-crm-api` starts it. Two parts of the task were moved rather than built empty, following the repository rule to add directories only when they are needed: the job runner, `crm/worker.py` and `scripts/run-crm-worker`, arrives with task 1.7, and each module package arrives with the first task that puts code in it. The journey now stops at `create_workspace`, which task 1.5 adds.
+
 ### 1.2 Database, roles and migrations
 
 - `scripts/crm-db` creates two roles and the development and test databases, with the `citext` and `pg_trgm` extensions. One role owns the tables and runs migrations; the application role owns nothing and cannot bypass row-level security.
@@ -168,6 +170,15 @@ Status: done on 2026-10-17. The kit is in `tests/crm/journey/`; it reaches the b
 **Done when:** a change made by one session, or by the job worker, reaches another session's stream within a second, and a reconnect replays what it missed.
 
 **Phase 1 checkpoint:** the isolation test passes across every table and route, and jobs and the stream work across processes.
+
+Status of tasks 1.2 to 1.9: coded on 2026-10-26, with tests for each task's "done when" in `tests/crm/` (`test_database`, `test_conventions`, `test_identity`, `test_seed`, `test_routes`, `test_jobs`, `test_files`, `test_stream`); the whole suite passes against the local `crm_test` database, and the real API and worker were started once against the development database. Not yet reviewed by a person. The journey now passes sign-in and the workspace settings and stops at `POST /v1/projects` (phase 2). Choices made while building, recorded in the specs:
+
+- `users` and `sessions` stay outside row security, as the schema says. The five lookups that must cross workspaces (sign-in memberships, one-time links, a workspace by slug, leasing and failing jobs) are `SECURITY DEFINER` functions owned by `crm_definer`, a role that cannot sign in. Row security is forced, so even the owner role sees nothing until it names a workspace.
+- Append-only is enforced by grants: the application role has only `SELECT` and `INSERT` on `audit_events` and `events`. The route wrapper refuses a successful write that wrote no audit row.
+- Idempotency keys apply to signed-in writes; sign-in and the one-time-link routes have no actor to key them by. A response's one-time secret (an invitation or reset link) is never stored, so a replay omits it.
+- Added routes: `POST /me/password`, `POST /users/{id}/password-reset` and `GET /files/{id}/content`. `POST /auth/password-reset/request` accepts and does nothing until the backend can send email.
+- Added columns: `events.position` (orders replay), `jobs.failed_at`, `files.purpose`.
+- Known limit of replay: an event that commits after a later-numbered one, while its browser is disconnected, is not replayed. Live delivery is unaffected; the window is a few milliseconds.
 
 ## Phase 2: CRM core
 
@@ -448,6 +459,7 @@ That is all 60 tables in the schema: the 59 from before, plus `idempotency_keys`
 | A corrected call outcome is recorded in `events` and `audit_events` until phase 5 adds `interventions` | This plan |
 | The worker's token for one conversation is signed and needs no table; its heartbeat uses a service secret from the settings, since a worker serves every workspace | This plan; consistent with [crm-api.md](crm-api.md#voice-worker-api) |
 | Concepts adopted from the 2026-10-18 review of the earlier systems' notes ([reference-review.md](reference-review.md)): failing closed on missing secrets, a guard on the test database, database-enforced append-only tables, call dispatch controls, fallback reasons, investigation commands, contacts by WhatsApp user id, shadow runs, evaluation metrics, fair dispatch and launchd jobs | Tasks 1.1, 1.2, 1.3, 3.2, 3.4, 3.7, 4.5, 5.1, 5.6 and 7, and V.1 and V.2; [crm-backend.md](crm-backend.md), [crm-schema.md](crm-schema.md), [crm-api.md](crm-api.md), [crm-ui.md](crm-ui.md) |
+| Building phase 1 added three routes, three columns and five cross-workspace lookup functions | [crm-api.md](crm-api.md), [crm-schema.md](crm-schema.md); this plan's phase 1 status |
 | Connecting a WhatsApp number had no route, and nothing set which template is used for what. Found while writing the journey test | `POST /channel-accounts` and `PATCH /whatsapp/templates/{id}` added to [crm-api.md](crm-api.md#chat) and the backend plan |
 | The default owner of new leads needed a home | A key in `tenants.settings`, noted in [crm-schema.md](crm-schema.md) |
 

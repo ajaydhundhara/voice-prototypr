@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# The CRM's PostgreSQL roles and databases (task 1.2).
+#
+#   scripts/crm-db create    roles, the development database (crm) and the test database
+#                            (crm_test), with the citext and pg_trgm extensions
+#   scripts/crm-db migrate   bring the development database to the latest migration
+#   scripts/crm-db status    the migration each database is at
+#
+# Roles:
+#   crm_owner    owns the tables and runs migrations
+#   crm_app      what the API and the worker connect as; owns nothing, cannot bypass row security
+#   crm_definer  cannot sign in; owns the few functions that look across workspaces
+#
+# `create` runs as a PostgreSQL superuser: by default the current OS user over the local socket
+# (Homebrew's default), or PGSUPERUSER. Passwords are optional: set CRM_DB_OWNER_PASSWORD and
+# CRM_DB_APP_PASSWORD to give the two login roles one; a local "trust" setup needs neither.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+PSQL=${PSQL:-psql}
+SUPER=(-v ON_ERROR_STOP=1 -X -q -U "${PGSUPERUSER:-$USER}")
+DATABASES=(crm crm_test)
+
+sql() { "$PSQL" "${SUPER[@]}" -d "$1" -c "$2"; }
+
+create() {
+  sql postgres "
+    do \$\$ begin
+      if not exists (select from pg_roles where rolname = 'crm_owner') then
+        create role crm_owner login nosuperuser nocreatedb nocreaterole;
+      end if;
+      if not exists (select from pg_roles where rolname = 'crm_app') then
+        create role crm_app login nosuperuser nocreatedb nocreaterole nobypassrls;
+      end if;
+      if not exists (select from pg_roles where rolname = 'crm_definer') then
+        create role crm_definer nologin nosuperuser bypassrls;
+      end if;
+    end \$\$;
+    grant crm_definer to crm_owner;"
+  if [[ -n ${CRM_DB_OWNER_PASSWORD:-} ]]; then
+    sql postgres "alter role crm_owner password '${CRM_DB_OWNER_PASSWORD//\'/\'\'}'"
+  fi
+  if [[ -n ${CRM_DB_APP_PASSWORD:-} ]]; then
+    sql postgres "alter role crm_app password '${CRM_DB_APP_PASSWORD//\'/\'\'}'"
+  fi
+  for db in "${DATABASES[@]}"; do
+    if ! "$PSQL" "${SUPER[@]}" -d postgres -Atc "select 1 from pg_database where datname = '$db'" | grep -q 1; then
+      sql postgres "create database $db owner crm_owner"
+    fi
+    sql "$db" "
+      create extension if not exists citext;
+      create extension if not exists pg_trgm;
+      revoke create on schema public from public;
+      grant usage on schema public to crm_app, crm_definer;
+      grant create on schema public to crm_definer;"
+    echo "database $db ready"
+  done
+}
+
+migrate() {
+  local url=${CRM_MIGRATION_DATABASE_URL:-postgresql://crm_owner@localhost/crm}
+  CRM_MIGRATION_DATABASE_URL=$url .venv/bin/alembic upgrade head
+}
+
+status() {
+  for db in "${DATABASES[@]}"; do
+    printf '%s: ' "$db"
+    "$PSQL" "${SUPER[@]}" -d "$db" -Atc "select version_num from alembic_version" 2>/dev/null || echo "not migrated"
+  done
+}
+
+case "${1:-}" in
+  create) create ;;
+  migrate) migrate ;;
+  status) status ;;
+  *) sed -n '2,9p' "$0"; exit 2 ;;
+esac

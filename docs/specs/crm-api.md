@@ -13,6 +13,8 @@ Rules already set in [contracts.md](contracts.md) (idempotency, the error shape,
 | `/webhooks/...` | WhatsApp | The provider's signature |
 | `/mcp` (later) | AI clients acting for a user | OAuth, with that user's permissions |
 
+`GET /health`, outside these surfaces, reports whether the database is reachable (200 or 503).
+
 The routes the browser speech harness uses today (`/voice/...`, `/internal/worker` and `/internal/sessions/{id}` in `src/voice_plane/api.py`) are not part of this API. They stay as they are until phase 3 moves the worker to `/internal/v1`.
 
 ## Conventions
@@ -118,7 +120,7 @@ All paths below are under `/v1`. "Who" uses the short names from [Roles](#roles)
 
 | Method and path | Who | What it does |
 |---|---|---|
-| `POST /auth/login` | Anyone | Email and password. Sets the cookie; returns what `GET /me` returns |
+| `POST /auth/login` | Anyone | Email, password and, for someone in several workspaces, `workspace` (its slug); without it they get `VALIDATION_FAILED` listing the choices. Sets the cookie; returns what `GET /me` returns |
 | `POST /auth/logout` | member | Ends the session |
 | `POST /auth/invitations/accept` | Holder of a one-time link | Sets the name and password, makes the membership active, signs in |
 | `POST /auth/password-reset/request` | Anyone | Always answers `202`, whether or not the address is known |
@@ -130,6 +132,7 @@ All paths below are under `/v1`. "Who" uses the short names from [Roles](#roles)
 | `GET /notifications` | member | Newest first; filter `unread=true` |
 | `POST /notifications/{id}/read` | member | Marks one read |
 | `POST /push-devices` | member | Registers a phone or browser for push notifications |
+| `POST /me/password` | member | Changes the member's own password, given the current one, and ends their other sessions |
 
 ### Team and workspace
 
@@ -137,7 +140,8 @@ All paths below are under `/v1`. "Who" uses the short names from [Roles](#roles)
 |---|---|---|
 | `GET /users` | member | Members with roles and state. Everyone needs the names, for owner pickers |
 | `POST /users` | admin | Invites a person: email, name, roles. Creates the membership as `invited` and a one-time link, which is returned to the admin to pass on until the backend can send email |
-| `PATCH /users/{id}` | admin | Changes roles, disables or removes a member. The last admin cannot be removed |
+| `PATCH /users/{id}` | admin | Changes roles, or removes a member from this workspace (status `removed`), which ends their sessions here. The last admin cannot be removed |
+| `POST /users/{id}/password-reset` | admin | Creates a one-time password-reset link for the admin to pass on, until the backend can send email |
 | `GET /tenants/current` | member | Name, timezone and settings |
 | `PATCH /tenants/current` | admin | Limits per customer and working hours |
 | `GET /audit-events` | manager | Newest first; filters for entity, actor, action and time |
@@ -161,7 +165,8 @@ All paths below are under `/v1`. "Who" uses the short names from [Roles](#roles)
 | `POST /materials/{id}/versions` | editor | Attaches an uploaded file as a new version, waiting for approval |
 | `POST /materials/{id}/approve` | approver | Approves the newest version and makes it the current one |
 | `POST /files` | member | Uploads one file and returns its id. Type and size are limited by what it is for |
-| `GET /files/{id}/url` | member | A short-lived link to download the file |
+| `GET /files/{id}/url` | member | A link to download the file, valid for 5 minutes. The workspace, file and expiry are inside its signed token |
+| `GET /files/{id}/content?token=` | Holder of a signed link | The file itself, as an attachment. An expired or altered link is `FORBIDDEN` |
 
 Publishing is the only way facts reach a call. A call pins the versions that were published when it started.
 
@@ -507,6 +512,7 @@ Writing the routes out one by one showed a few that the plan's summary table lac
 | `GET /ai/switches`, `GET /tenants/current` | The switches and the limits could be changed but not read |
 | `GET /copilot/threads/{id}` | The assistant's conversation could not be reloaded |
 | `POST /channel-accounts`, `PATCH /whatsapp/templates/{id}` | Found while writing the journey test (build plan task 0.2): nothing connected a WhatsApp number or said which template sends the brochure |
+| `POST /me/password`, `POST /users/{id}/password-reset`, `GET /files/{id}/content` | Found while building phase 1: a password change had no route, an admin had no way to create the reset link they pass on, and a signed link needed a route to open |
 
 ## Left open
 

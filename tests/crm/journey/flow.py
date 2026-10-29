@@ -11,7 +11,7 @@ from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
 
 from .api import Api, sign_in
-from .backend import Member, create_workspace, open_backend
+from .backend import Member, create_workspace, hook_method, open_backend
 from .core import check, field, find, iso, items_of
 from .data import (
     BROCHURE_PDF,
@@ -70,8 +70,9 @@ class Journey:
 
     async def settle(self) -> None:
         """Run background jobs until none are due, as the job worker would."""
+        run_pending_jobs = hook_method(self.backend, "run_pending_jobs", "1.7")
         for _ in range(MAX_JOB_ROUNDS):
-            if not await self.backend.run_pending_jobs():
+            if not await run_pending_jobs():
                 return
         raise RuntimeError(f"background jobs were still being added after {MAX_JOB_ROUNDS} rounds")
 

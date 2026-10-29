@@ -1,0 +1,286 @@
+#!/usr/bin/env bash
+# Start, stop and inspect every service of the voice prototype in one go.
+#
+#   scripts/voice up [--fake] [--no-models]   start in dependency order, waiting for each to be healthy
+#   scripts/voice down                        stop everything this script started, in reverse order
+#   scripts/voice status                      PID, liveness and health of each service
+#   scripts/voice logs [name]                 follow one service's log, or all of them
+#
+# Ports and health URLs come from the environment, then .env: GEMMA_URL, QWEN_URL, LLM_URL,
+# INTERNAL_API_URL. PIDs and logs live in .run/ (git-ignored). Only processes recorded there are
+# ever stopped; nothing is killed by name or by port.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+RUN=.run
+LOGS=$RUN/logs
+ORDER="asr llm tts api worker"
+
+# A setting from the environment, else from .env, else the default. .env is read, not sourced,
+# so values with shell characters in them are taken literally.
+setting() {
+  local key=$1 default=${2:-} value=${!1:-}
+  if [[ -z $value && -f .env ]]; then
+    value=$(grep -E "^${key}=" .env | tail -n 1 | cut -d= -f2- | sed -E 's/^["'\'']|["'\'']$//g' || true)
+  fi
+  printf '%s' "${value:-$default}"
+}
+
+host_of() { sed -E 's#^[a-z]+://([^/:]+).*#\1#' <<<"$1"; }
+port_of() {
+  local port
+  port=$(sed -nE 's#^[a-z]+://[^/:]+:([0-9]+).*#\1#p' <<<"$1")
+  printf '%s' "${port:-80}"
+}
+origin_of() { sed -E 's#^([a-z]+://[^/]+).*#\1#' <<<"$1"; }
+is_local() { [[ $1 == 127.0.0.1 || $1 == localhost || $1 == ::1 ]]; }
+
+GEMMA_URL=$(setting GEMMA_URL http://127.0.0.1:8081/v1/chat/completions)
+QWEN_URL=$(setting QWEN_URL http://127.0.0.1:8881/v1/audio/speech/stream)
+LLM_URL=$(setting LLM_URL "$GEMMA_URL")
+API_URL=$(setting INTERNAL_API_URL http://127.0.0.1:8000)
+ASR_PORT=$(port_of "$GEMMA_URL")
+TTS_PORT=$(port_of "$QWEN_URL")
+LLM_PORT=$(port_of "$LLM_URL")
+API_PORT=$(port_of "$API_URL")
+
+# The separate chat LLM runs only when LLM_URL is local and not served by the ASR server.
+needs_llm() { is_local "$(host_of "$LLM_URL")" && [[ $LLM_PORT != "$ASR_PORT" ]]; }
+
+port() {
+  case $1 in
+    asr) echo "$ASR_PORT" ;; llm) echo "$LLM_PORT" ;; tts) echo "$TTS_PORT" ;;
+    api) echo "$API_PORT" ;; worker) echo "" ;;
+  esac
+}
+
+# Text that must appear in a recorded PID's command line, so a PID reused after a crash or
+# reboot is never mistaken for one of ours.
+marker() {
+  case $1 in
+    asr) echo "mlx_vlm.server" ;; llm) echo "mlx_lm.server" ;;
+    tts) echo "voice_plane.tts_server" ;; api) echo "voice_plane.api:app" ;;
+    worker) echo "voice_plane.worker" ;;
+  esac
+}
+
+health_url() {
+  case $1 in
+    asr) setting GEMMA_HEALTH_URL "$(origin_of "$GEMMA_URL")/health" ;;
+    llm) setting LLM_HEALTH_URL "$(origin_of "$LLM_URL")/v1/models" ;;
+    tts) setting QWEN_HEALTH_URL "$(origin_of "$QWEN_URL")/health" ;;
+    api | worker) echo "http://127.0.0.1:$API_PORT/health" ;;
+  esac
+}
+
+# Seconds to wait for health. The worker pre-renders fixed phrases before registering.
+patience() {
+  case $1 in
+    asr | llm | tts) echo 600 ;; api) echo 60 ;; worker) echo 900 ;;
+  esac
+}
+
+launch() {
+  case $1 in
+    asr) ASR_PORT=$ASR_PORT exec scripts/run-asr ;;
+    llm) LLM_PORT=$LLM_PORT exec scripts/run-llm ;;
+    tts) TTS_PORT=$TTS_PORT exec scripts/run-tts ;;
+    api) exec .venv/bin/uvicorn voice_plane.api:app --host 127.0.0.1 --port "$API_PORT" ;;
+    worker) exec .venv/bin/python -m voice_plane.worker start ;;
+  esac
+}
+
+pid_of() {
+  local file=$RUN/$1.pid pid
+  [[ -f $file ]] || return 1
+  pid=$(<"$file")
+  if [[ $pid =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null &&
+    ps -p "$pid" -o command= | grep -qF -- "$(marker "$1")"; then
+    echo "$pid"
+    return 0
+  fi
+  rm -f "$file" # stale: the process is gone or the PID now belongs to something else
+  return 1
+}
+
+listener() { [[ -n $1 ]] && lsof -nP -iTCP:"$1" -sTCP:LISTEN -t 2>/dev/null | head -n 1; }
+
+healthy() {
+  local body
+  body=$(curl -fsS --max-time 3 "$(health_url "$1")" 2>/dev/null) || return 1
+  case $1 in
+    tts) ! grep -qE '"ok": *false' <<<"$body" ;;
+    worker) grep -qE '"worker": *"ready"' <<<"$body" ;;
+    *) return 0 ;;
+  esac
+}
+
+wait_healthy() {
+  local name=$1 pid=$2 limit waited=0
+  limit=$(patience "$name")
+  printf '  waiting for %s to be healthy' "$name"
+  while ! healthy "$name"; do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      printf '\n%s exited during startup. Last lines of %s:\n' "$name" "$LOGS/$name.log" >&2
+      tail -n 20 "$LOGS/$name.log" >&2
+      rm -f "$RUN/$name.pid"
+      return 1
+    fi
+    if ((waited >= limit)); then
+      printf '\n%s was not healthy after %ss (still running as PID %s). See %s\n' \
+        "$name" "$limit" "$pid" "$LOGS/$name.log" >&2
+      return 1
+    fi
+    sleep 2
+    waited=$((waited + 2))
+    printf '.'
+  done
+  printf ' ok (%ss)\n' "$waited"
+}
+
+start() {
+  local name=$1 pid busy
+  if pid=$(pid_of "$name"); then
+    echo "$name already running (PID $pid)"
+    return 0
+  fi
+  if busy=$(listener "$(port "$name")") && [[ -n $busy ]]; then
+    echo "Port $(port "$name") for $name is already in use by PID $busy ($(ps -p "$busy" -o command= | cut -c1-80))." >&2
+    echo "Stop it, or start without this service (--no-models skips asr, llm and tts)." >&2
+    return 1
+  fi
+  mkdir -p "$LOGS"
+  printf '\n=== %s started %s ===\n' "$name" "$(date '+%F %T')" >>"$LOGS/$name.log"
+  # Job control gives each service its own process group, so `down` also stops its children
+  # (the LiveKit worker runs calls in child processes).
+  set -m
+  (launch "$name") </dev/null >>"$LOGS/$name.log" 2>&1 &
+  pid=$!
+  set +m
+  echo "$pid" >"$RUN/$name.pid"
+  echo "$name started (PID $pid, log $LOGS/$name.log)"
+  wait_healthy "$name" "$pid"
+}
+
+stop() {
+  local name=$1 pid waited=0
+  pid=$(pid_of "$name") || return 0
+  printf 'stopping %s (PID %s)' "$name" "$pid"
+  kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+  while kill -0 "$pid" 2>/dev/null && ((waited < 20)); do
+    sleep 0.5
+    waited=$((waited + 1))
+    printf '.'
+  done
+  if kill -0 "$pid" 2>/dev/null; then
+    printf ' forcing'
+    kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
+  fi
+  rm -f "$RUN/$name.pid"
+  printf ' stopped\n'
+}
+
+build_client() {
+  if [[ ! -f dist/index.html ]] ||
+    [[ -n $(find src/browser index.html vite.config.ts package.json -newer dist/index.html 2>/dev/null | head -n 1) ]]; then
+    echo "building the browser client"
+    mkdir -p "$LOGS"
+    if ! npm run build >"$LOGS/build.log" 2>&1; then
+      echo "npm run build failed:" >&2
+      tail -n 20 "$LOGS/build.log" >&2
+      return 1
+    fi
+  fi
+}
+
+cmd_up() {
+  local fake=false models=true
+  for arg in "$@"; do
+    case $arg in
+      --fake) fake=true ;;
+      --no-models) models=false ;;
+      *) echo "unknown option: $arg" >&2 && exit 2 ;;
+    esac
+  done
+  mkdir -p "$RUN"
+  if $fake; then
+    export VOICE_MODE=fake
+  elif [[ $(setting VOICE_MODE fake) != live ]]; then
+    echo "VOICE_MODE is not live in .env; starting fake mode (API only)."
+    fake=true
+  fi
+  trap 'echo "Startup stopped. Services already up keep running; stop them with: scripts/voice down" >&2' ERR
+  if ! $fake && $models; then
+    start asr
+    if needs_llm; then start llm; fi
+    start tts
+  fi
+  build_client
+  start api
+  if ! $fake; then start worker; fi
+  trap - ERR
+  echo
+  cmd_status
+  echo
+  echo "Open http://localhost:$API_PORT (or PUBLIC_ORIGIN). Stop everything with: scripts/voice down"
+}
+
+cmd_down() {
+  local name stopped=false
+  for name in worker api llm tts asr; do
+    if pid_of "$name" >/dev/null; then
+      stop "$name"
+      stopped=true
+    fi
+  done
+  $stopped || echo "nothing to stop"
+}
+
+cmd_status() {
+  local name pid state health busy
+  printf '%-7s %-8s %-6s %-9s %s\n' SERVICE PID PORT STATE HEALTH
+  for name in $ORDER; do
+    if pid=$(pid_of "$name"); then
+      state=running
+      if healthy "$name"; then health=ok; else health="not ready"; fi
+    else
+      pid=- state=stopped health=-
+      if [[ $name == llm ]] && ! needs_llm; then
+        health="not needed (LLM_URL is $(origin_of "$LLM_URL"))"
+      elif busy=$(listener "$(port "$name")") && [[ -n $busy ]]; then
+        health="port in use by PID $busy (not started here)"
+      fi
+    fi
+    printf '%-7s %-8s %-6s %-9s %s\n' "$name" "$pid" "$(port "$name")" "$state" "$health"
+  done
+  if body=$(curl -fsS --max-time 5 "http://127.0.0.1:$API_PORT/health" 2>/dev/null); then
+    echo "api /health: $body"
+  fi
+}
+
+cmd_logs() {
+  local files=()
+  if [[ $# -gt 0 ]]; then
+    files=("$LOGS/$1.log")
+  else
+    for name in $ORDER build; do
+      [[ -f $LOGS/$name.log ]] && files+=("$LOGS/$name.log")
+    done
+  fi
+  if [[ ${#files[@]} -eq 0 || ! -f ${files[0]} ]]; then
+    echo "no logs yet in $LOGS/" >&2
+    exit 1
+  fi
+  exec tail -n 50 -F "${files[@]}"
+}
+
+case ${1:-} in
+  up) shift && cmd_up "$@" ;;
+  down) cmd_down ;;
+  status) cmd_status ;;
+  logs) shift && cmd_logs "$@" ;;
+  *)
+    sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'
+    exit 2
+    ;;
+esac

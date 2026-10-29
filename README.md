@@ -22,11 +22,14 @@ src/voice_plane/   Python API, LiveKit worker, conversation engine, provider ada
   calls.py         Call record review CLI (list, report, delete)
   tts_server.py    Local streaming Qwen3-TTS server (runs in .venv-models)
 src/policy_plane/  Tenant policy and project facts: schema, checks, price freshness, call brief
+src/crm/           CRM backend, being built (docs/specs/crm-build-plan.md): phase 1 foundation
 src/browser/       TypeScript client (Vite)
 projects/          Tenant policy, project facts, and source documents, per tenant and project
-scripts/           run-asr, run-tts and run-llm: start the local model servers
+scripts/           voice: start/stop every voice service; run-asr, run-tts and run-llm: the
+                   local model servers; crm-db, run-crm-api, run-crm-worker: the CRM
+migrations/        CRM database migrations (Alembic, run as the owner role)
 voices/            Reference recordings for the TTS voice (git-ignored)
-tests/             pytest suite (no credentials or network needed)
+tests/             pytest suite (no credentials or network needed); tests/crm/ needs the local CRM test database
 docs/specs/        Specifications
 ```
 
@@ -114,9 +117,50 @@ npm run build
 
 Open `http://localhost:8000`, enter the access code if one is configured and press Unlock, then Start conversation, and type a turn. The API serves the built client from `dist/`.
 
+## Run the CRM backend (verified)
+
+The CRM backend is being built task by task (`docs/specs/crm-build-plan.md`); phase 1, the foundation, is in place: workspaces isolated by row-level security, sign-in and roles, audit, background jobs, files and the live stream. It needs PostgreSQL 17 or newer.
+
+Create the roles (`crm_owner`, `crm_app`, `crm_definer`) and the `crm` and `crm_test` databases, as a PostgreSQL superuser (by default the current user over the local socket):
+
+```bash
+scripts/crm-db create
+```
+
+Bring the development database to the latest migration, then seed it with the pilot workspace and a second one for trying isolation (set the `CRM_SEED_*` values in `.env` first):
+
+```bash
+scripts/crm-db migrate
+```
+
+```bash
+.venv/bin/python -m crm.seed
+```
+
+Start the API on 127.0.0.1:8100 and the background worker:
+
+```bash
+scripts/run-crm-api
+```
+
+```bash
+scripts/run-crm-worker
+```
+
+| Variable | Purpose |
+|---|---|
+| `CRM_DATABASE_URL` | PostgreSQL as `crm_app`, which owns nothing and cannot bypass row security |
+| `CRM_MIGRATION_DATABASE_URL` | The same database as `crm_owner`; only migrations use it |
+| `CRM_SIGNING_KEY` | At least 32 characters; signs short-lived file links |
+| `CRM_WEB_ORIGIN` | Exact origin of the CRM web app; writes from any other origin are refused |
+| `CRM_PORT` | Port on 127.0.0.1 (default 8100; the voice API keeps 8000) |
+| `CRM_FILES_DIR` | Private folder for uploads (default `.crm-files`, git-ignored) |
+
+`GET http://127.0.0.1:8100/health` answers `{"ok": true, "database": "reachable"}`, or 503. The CRM tests in `tests/crm/` run against `crm_test`, migrated once per run and emptied before each test; emptying refuses any database whose name does not end in `_test`. Without `scripts/crm-db create` they skip, and the first-journey tests fail.
+
 ## Run in live mode
 
-Each command runs in its own terminal from the repository root.
+To run each service by hand instead, run each command in its own terminal from the repository root.
 
 1. Speech recognition on port 8081 (verified). The first transcription after start is slower (about 4 s versus about 1 s warm), so discard the first turn when benchmarking.
 
