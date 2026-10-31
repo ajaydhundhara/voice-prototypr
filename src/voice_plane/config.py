@@ -1,6 +1,9 @@
+import re
 from urllib.parse import urlparse
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+E164 = re.compile(r"\+[1-9][0-9]{6,14}")
 
 
 class Settings(BaseSettings):
@@ -42,6 +45,20 @@ class Settings(BaseSettings):
     # period and never written to logs.
     call_records_dir: str = ""
     call_records_days: int = 7
+    # Phone calls through a Twilio Elastic SIP trunk and LiveKit SIP (docs/telephony.md).
+    # The Twilio number, E.164; empty means no phone calls are set up.
+    phone_number: str = ""
+    # Comma-separated E.164 numbers that may call in and be dialed; nobody else, either way.
+    phone_allowed_numbers: str = ""
+    # Call type for incoming calls (an id from tenant.yaml); empty uses the default.
+    phone_inbound_call: str = ""
+    # Outgoing calls only: the trunk's Termination SIP URI and its credential list entry.
+    twilio_termination_uri: str = ""
+    twilio_sip_username: str = ""
+    twilio_sip_password: str = ""
+
+    def phone_allowed(self) -> set[str]:
+        return {n.strip() for n in self.phone_allowed_numbers.split(",") if n.strip()}
 
     def missing(self) -> list[str]:
         missing = []
@@ -69,6 +86,21 @@ class Settings(BaseSettings):
             missing.append("tts_prebuffer_ms (0 to 2000)")
         if not 1 <= self.call_records_days <= 90:
             missing.append("call_records_days (1 to 90)")
+        if self.phone_number and not E164.fullmatch(self.phone_number):
+            missing.append("phone_number (E.164, e.g. +14155550100)")
+        if any(not E164.fullmatch(n) for n in self.phone_allowed()):
+            missing.append("phone_allowed_numbers (comma-separated E.164 numbers)")
+        if not re.fullmatch(r"[a-z0-9-]*", self.phone_inbound_call):
+            missing.append("phone_inbound_call (a call type id)")
+        if self.twilio_termination_uri and not (
+            self.twilio_termination_uri.endswith(".pstn.twilio.com")
+            and self.twilio_sip_username
+            and self.twilio_sip_password
+        ):
+            missing.append(
+                "twilio_termination_uri (<name>.pstn.twilio.com) with twilio_sip_username "
+                "and twilio_sip_password"
+            )
         if self.voice_mode == "live":
             for key in (
                 "livekit_url",

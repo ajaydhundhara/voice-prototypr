@@ -15,7 +15,7 @@ from policy_plane.loader import PolicyError, load_project
 from policy_plane.script import call_choices
 
 from .adapters import FakeASR, FakeLLM, FakeTTS
-from .config import Settings
+from .config import E164, Settings
 from .control import LiveRooms, Sessions
 from .engine import DISCLOSURE, Engine
 from .health import dependencies
@@ -46,6 +46,18 @@ class Heartbeat(BaseModel):
 class WorkerState(BaseModel):
     joined: bool = False
     ended: bool = False
+
+
+class InboundCall(BaseModel):
+    # The room LiveKit's dispatch rule created for the call, and the caller's number as
+    # LiveKit reports it (sip.phoneNumber).
+    room: str = Field(pattern=r"^inbound-[A-Za-z0-9_+-]{1,120}$")
+    caller: str = Field(default="", max_length=32)
+
+
+class Dial(BaseModel):
+    number: str = Field(pattern=f"^{E164.pattern}$")
+    call: str = Field(default="", max_length=64, pattern=r"^[a-z0-9-]*$")
 
 
 class FakePlayback:
@@ -326,6 +338,46 @@ def create_app(settings: Settings | None = None, rooms=None) -> FastAPI:
         if body.ended:
             await finish(r)
         return {"ok": True}
+
+    @app.post("/internal/phone/inbound", status_code=201)
+    async def inbound_call(body: InboundCall, request: Request):
+        """The worker claims the one session for a phone call LiveKit has already answered."""
+        internal(request)
+        if body.caller not in s.phone_allowed():
+            raise HTTPException(403, "caller_not_allowed")
+        try:
+            r = await sessions.reserve("phone", channel="inbound")
+        except RuntimeError as exc:
+            raise HTTPException(409, "busy") from exc
+        r.room, r.call = body.room, s.phone_inbound_call
+        r.joined, r.worker_seen = True, time.monotonic()
+        return {"id": r.id, "call": r.call}
+
+    @app.post("/internal/phone/dial", status_code=201)
+    async def dial(body: Dial, request: Request):
+        """Place an outgoing call. Internal only: the public page cannot spend phone credit."""
+        internal(request)
+        if s.voice_mode != "live" or not media:
+            raise HTTPException(503, "phone_unavailable")
+        if body.number not in s.phone_allowed():
+            raise HTTPException(403, "number_not_allowed")
+        if (await health())["status"] != "ready":
+            raise HTTPException(503, "dependencies_not_ready")
+        try:
+            r = await sessions.reserve("phone", channel="outbound")
+        except RuntimeError as exc:
+            raise HTTPException(409, "busy") from exc
+        r.call = body.call
+        try:
+            async with asyncio.timeout(15):
+                await media.dial(r, body.number)
+        except Exception as exc:
+            try:
+                await finish(r)
+            except Exception:
+                r.ending = True
+            raise HTTPException(503, "dial_failed") from exc
+        return {"id": r.id, "call": r.call}
 
     dist = Path(__file__).resolve().parents[2] / "dist"
     if dist.exists():

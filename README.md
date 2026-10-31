@@ -20,6 +20,7 @@ src/voice_plane/   Python API, LiveKit worker, conversation engine, provider ada
   speech.py        Sentence splitting and the speech-segment gate
   observe.py       Opt-in per-call records: transcript, timings, tokens, machine load
   calls.py         Call record review CLI (list, report, delete)
+  phone.py         Phone calls through Twilio + LiveKit SIP: setup, status, dial (CLI)
   tts_server.py    Local streaming Qwen3-TTS server (runs in .venv-models)
 src/policy_plane/  Tenant policy and project facts: schema, checks, price freshness, call brief
 src/crm/           CRM backend, being built (docs/specs/crm-build-plan.md): phase 1 foundation
@@ -99,6 +100,7 @@ Copy `.env.example` to `.env` and fill it in. Settings are read from `.env` in t
 | `PROJECT_DIR` | Optional project the agent answers about, such as `projects/ats-homekraft/grandstand` (live). Empty keeps the generic demo prompt |
 | `VAD_*` | Turn-boundary timings; see `.env.example` for defaults |
 | `TTS_PREBUFFER_MS` | Audio gathered before a reply sentence plays while the reply model is still writing (default 500, 0 disables). The LLM and TTS share the GPU; without it synthesis fell behind real time and words broke mid-way |
+| `PHONE_NUMBER`, `PHONE_ALLOWED_NUMBERS`, `PHONE_INBOUND_CALL`, `TWILIO_*` | Optional phone calls for testing; see [docs/telephony.md](docs/telephony.md) |
 | `CALL_RECORDS_DIR`, `CALL_RECORDS_DAYS` | Optional local call records for review, such as `.calls`, kept 7 days by default; empty disables them (see [Call records](#call-records)) |
 
 `GET /health` reports `missing_configuration` with the missing keys, or each component as `ready`, `unavailable`, `model_not_loaded`, or `model_not_found`. It never returns secrets.
@@ -200,6 +202,24 @@ that call. The scripts and how to add a call type are in
 [docs/specs/call-script.md](docs/specs/call-script.md).
 
 Only one session can be active; a second Start returns "busy". Use a headset for acceptance runs; speaker playback relies on browser echo cancellation.
+
+## Phone calls (not yet verified)
+
+Testers can also reach the agent by phone: incoming calls to a Twilio number, and outgoing
+calls to listed tester numbers, through LiveKit SIP. The Twilio console steps, settings, and
+commands are in [docs/telephony.md](docs/telephony.md). After filling in the `PHONE_*` and
+`TWILIO_*` settings:
+
+```bash
+.venv/bin/python -m voice_plane.phone setup
+```
+
+```bash
+.venv/bin/python -m voice_plane.phone dial +919876543210
+```
+
+Phone calls share the single session with the browser page. The code and its tests exist; no
+call through Twilio has been placed yet.
 
 ## Project facts (verified)
 

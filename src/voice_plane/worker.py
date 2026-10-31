@@ -23,11 +23,13 @@ from policy_plane.script import all_openings, answers, spoken
 from .adapters import PROMPT, Gemma, HostedLLM, Qwen
 from .config import Settings
 from .contracts import PCM, ScriptEnd
+from .control import RING_S
 from .endpoint import Endpointer
 from .engine import CLARIFY, DISCLOSURE, SHORTER, Engine, split_sentences
 from .health import dependencies
 from .inputs import InputTracks
 from .observe import CallRecord, Machine, local_servers, prune, server_info
+from .phone import INBOUND_PREFIX, OUTBOUND_PREFIX
 from .phrases import CachedPhrases
 from .pronounce import pronounce
 from .speech import HarnessValidator
@@ -152,10 +154,78 @@ def dispatched(metadata: str) -> tuple[str, str]:
     return sid, call
 
 
+def channel_of(room: str) -> str:
+    """How the caller reached this room: "browser", or "inbound"/"outbound" by phone."""
+    if room.startswith(INBOUND_PREFIX):
+        return "inbound"
+    if room.startswith(OUTBOUND_PREFIX):
+        return "outbound"
+    return "browser"
+
+
+def caller_of(channel: str, sid: str) -> str:
+    """The caller's participant identity in a browser or outgoing-call room."""
+    return ("browser-" if channel == "browser" else OUTBOUND_PREFIX) + sid
+
+
+async def claim_inbound(ctx: JobContext, client: httpx.AsyncClient, headers: dict):
+    """Claim the one session for an incoming phone call. Returns (session id, call type,
+    caller identity), or None when the API refuses it (busy, or a caller it does not allow)."""
+    await ctx.connect(auto_subscribe=AutoSubscribe.AUDIO_ONLY)
+    try:
+        async with asyncio.timeout(15):
+            caller = await ctx.wait_for_participant(kind=rtc.ParticipantKind.PARTICIPANT_KIND_SIP)
+        response = await client.post(
+            f"{s.internal_api_url}/internal/phone/inbound",
+            headers=headers,
+            json={"room": ctx.room.name, "caller": caller.attributes.get("sip.phoneNumber", "")},
+            timeout=3,
+        )
+    except Exception:
+        return None
+    if response.status_code != 201:
+        return None
+    claimed = response.json()
+    return claimed["id"], claimed["call"], caller.identity
+
+
+async def answered(room: rtc.Room, participant, stop: asyncio.Event) -> bool:
+    """Wait until a dialled phone is picked up or the call ends; True if it was answered."""
+
+    def active() -> bool:
+        return participant.attributes.get("sip.callStatus") == "active"
+
+    changed = asyncio.Event()
+
+    def on_change(_, who):
+        if who.identity == participant.identity:
+            changed.set()
+
+    room.on("participant_attributes_changed", on_change)
+    try:
+        while not active() and not stop.is_set():
+            changed.clear()
+            waits = [asyncio.ensure_future(stop.wait()), asyncio.ensure_future(changed.wait())]
+            try:
+                await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for wait in waits:
+                    wait.cancel()
+    finally:
+        room.off("participant_attributes_changed", on_change)
+    return active() and not stop.is_set()
+
+
 async def accept(request: JobRequest):
+    room = request.job.room.name
+    if channel_of(room) == "inbound":
+        # LiveKit's inbound trunk already refused callers outside PHONE_ALLOWED_NUMBERS; the
+        # entrypoint claims the session and hangs up if the API refuses it.
+        await request.accept(identity="worker-" + request.job.id, name="AI voice assistant")
+        return
     sid, _ = dispatched(request.job.metadata)
     # Only accept a dispatch tied to the current server-side reservation.
-    if len(sid) != 32 or request.job.room.name != "voice-" + sid:
+    if len(sid) != 32 or room not in {"voice-" + sid, OUTBOUND_PREFIX + sid}:
         await request.reject()
         return
     try:
@@ -175,14 +245,25 @@ async def accept(request: JobRequest):
 async def entrypoint(ctx: JobContext):
     import json
 
-    sid, call_type = dispatched(ctx.job.metadata)
-    stop = asyncio.Event()
+    channel = channel_of(ctx.job.room.name)
     client = httpx.AsyncClient(timeout=15, trust_env=False)
+    headers = {"Authorization": "Bearer " + s.internal_secret}
+    if channel == "inbound":
+        claimed = await claim_inbound(ctx, client, headers)
+        if claimed is None:
+            await client.aclose()
+            await ctx.delete_room()  # hang up
+            await ctx.room.disconnect()
+            return
+        sid, call_type, caller = claimed
+    else:
+        sid, call_type = dispatched(ctx.job.metadata)
+        caller = caller_of(channel, sid)
+    stop = asyncio.Event()
     tts = Qwen(s, client)
     playback = LivePlayback()
     endpoint = Endpointer(s)
     model = silero.VAD.load(sample_rate=16000, max_buffered_speech=1)
-    headers = {"Authorization": "Bearer " + s.internal_secret}
     try:
         setup = call_setup(datetime.now().astimezone(), call_type)
     except Exception:  # an edited project file failed its checks; refuse the call
@@ -205,6 +286,7 @@ async def entrypoint(ctx: JobContext):
         record.write(
             "call_started",
             session=sid,
+            channel=channel,
             project_dir=s.project_dir or None,
             call_type=call_type or None,
             opening=setup.opening if setup else None,
@@ -315,35 +397,42 @@ async def entrypoint(ctx: JobContext):
 
     inputs = InputTracks(capture, lost_input)
 
-    def browser_microphone(track, publication, participant) -> bool:
+    def caller_microphone(track, publication, participant) -> bool:
         return (
-            participant.identity == "browser-" + sid
+            participant.identity == caller
             and track.kind == rtc.TrackKind.KIND_AUDIO
-            and publication.source == rtc.TrackSource.SOURCE_MICROPHONE
+            and (
+                publication.source == rtc.TrackSource.SOURCE_MICROPHONE
+                or participant.kind == rtc.ParticipantKind.PARTICIPANT_KIND_SIP
+            )
         )
 
     def existing_microphones():
         for participant in ctx.room.remote_participants.values():
             for publication in participant.track_publications.values():
-                if publication.track and browser_microphone(
+                if publication.track and caller_microphone(
                     publication.track, publication, participant
                 ):
                     yield publication.track
 
     def track_subscribed(track, publication, participant):
-        if browser_microphone(track, publication, participant):
+        if caller_microphone(track, publication, participant):
             inputs.subscribed(track)
 
     def track_unsubscribed(track, publication, participant):
-        if participant.identity == "browser-" + sid:
+        if participant.identity == caller:
             inputs.suspend_soon()
 
     def participant_disconnected(participant):
-        if participant.identity == "browser-" + sid:
-            inputs.participant_left()
+        if participant.identity != caller:
+            return
+        if channel == "browser":
+            inputs.participant_left()  # a browser may reconnect
+        else:
+            end("caller_hung_up")
 
     def participant_connected(participant):
-        if participant.identity == "browser-" + sid:
+        if participant.identity == caller:
             inputs.participant_joined()
 
     ctx.room.on("track_subscribed", track_subscribed)
@@ -389,7 +478,16 @@ async def entrypoint(ctx: JobContext):
         for microphone in existing_microphones():
             inputs.subscribed(microphone)
         async with asyncio.timeout(30):
-            await ctx.wait_for_participant(identity="browser-" + sid)
+            participant = await ctx.wait_for_participant(identity=caller)
+        if channel == "outbound":
+            try:
+                async with asyncio.timeout(RING_S + 5):
+                    picked_up = await answered(ctx.room, participant, stop)
+            except TimeoutError:
+                picked_up = False
+            if not picked_up:
+                end("no_answer")
+                return
         if setup is None:
             await engine.event("error", code="project_unavailable")
             end("project_unavailable")
