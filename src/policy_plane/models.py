@@ -261,6 +261,22 @@ class EndLine(Model):
     action: str | None = None
 
 
+class SilenceLines(Model):
+    """What the agent says when the caller goes quiet, shared by every call type. `nudge`
+    is spoken after the first silence, `goodbye` after the second, which ends the call as
+    NO_RESPONSE. Both are spoken verbatim from the phrase cache, never by the reply model."""
+
+    nudge: str
+    goodbye: str
+
+    @model_validator(mode="after")
+    def lines_fit_the_speech_gate(self):
+        long = [name for name in ("nudge", "goodbye") if sentence_count(getattr(self, name)) > 2]
+        if long:
+            raise ValueError(f"silence lines longer than two sentences: {long}")
+        return self
+
+
 class CallType(Model):
     """One kind of call: its opening, the lines spoken verbatim inside it, the lines that end
     it, and the flow the reply model follows. Adding a call type is a tenant file change, not
@@ -340,6 +356,8 @@ class CallScript(Model):
     greetings: Greetings
     answers: dict[str, str]
     calls: dict[str, CallType]
+    # Without it the worker's generic lines are used.
+    silence: SilenceLines | None = None
 
     @property
     def default_call(self) -> str:

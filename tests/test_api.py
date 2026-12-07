@@ -87,7 +87,7 @@ async def test_health_distinguishes_missing_and_fake(settings):
             transport=httpx.ASGITransport(app=app), base_url="http://test"
         ) as client:
             assert (await client.get("/health")).json()["status"] == "ready"
-            settings.demo_access_code = "too-short"
+            settings.demo_access_code = "short"
             result = (await client.get("/health")).json()
             assert result["status"] == "missing_configuration"
             assert "internal_secret" not in str(result)
@@ -239,3 +239,68 @@ async def test_the_selector_lists_the_projects_calls_and_the_choice_reaches_disp
             await client.delete(f"/voice/sessions/{plain['id']}")
             refused = await client.post("/voice/sessions", json={"call": "Bad Call"})
             assert refused.status_code == 422
+
+
+async def test_phone_reservation_waits_for_answer_and_needs_no_browser_heartbeat(settings):
+    now = [100.0]
+    sessions = Sessions(settings, clock=lambda: now[0])
+    r = await sessions.reserve("phone", phone=True)
+    now[0] = 174.9  # still ringing
+    assert not sessions.expired(r)
+    now[0] = 175
+    assert sessions.expired(r)
+    r.joined = True
+    r.worker_seen = 175
+    now[0] = 189.9  # no browser heartbeat ever arrives on a phone call
+    assert not sessions.expired(r)
+    now[0] = 190
+    assert sessions.expired(r)
+
+
+async def test_phone_call_endpoint_is_internal_and_off_unless_configured(settings):
+    app = create_app(settings)
+    headers = {"Authorization": "Bearer " + settings.internal_secret}
+    async with app.router.lifespan_context(app):
+        async with authenticated(app, settings) as client:
+            call = {"to": "+919999999999"}
+            assert (await client.post("/internal/calls", json=call)).status_code == 403
+            bad = await client.post("/internal/calls", json={"to": "9999999999"}, headers=headers)
+            assert bad.status_code == 422
+            off = await client.post("/internal/calls", json=call, headers=headers)
+            assert off.status_code == 503
+            assert off.json()["detail"] == "phone_calls_not_configured"
+            assert app.state.sessions.current is None
+
+
+async def test_browser_phone_call_needs_access_an_indian_number_and_a_trunk(settings):
+    app = create_app(settings)
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        origin = {"Origin": settings.public_origin}
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://localhost:8000", headers=origin
+        ) as stranger:
+            call = {"to": "+919999999999"}
+            assert (await stranger.post("/voice/phone-calls", json=call)).status_code == 401
+        async with authenticated(app, settings) as client:
+            abroad = await client.post("/voice/phone-calls", json={"to": "+15105550100"})
+            assert abroad.status_code == 422
+            off = await client.post("/voice/phone-calls", json=call)
+            assert off.status_code == 503
+            assert off.json()["detail"] == "phone_calls_not_configured"
+            assert (await client.get("/health")).json()["phone"] is False
+
+
+async def test_open_access_page_cannot_dial_through_the_public_tunnel(settings):
+    settings.demo_access_code = ""
+    app = create_app(settings)
+    async with app.router.lifespan_context(app):
+        async with authenticated(app, settings) as client:
+            for header in ("cf-connecting-ip", "x-forwarded-for"):
+                blocked = await client.post(
+                    "/voice/phone-calls",
+                    json={"to": "+919999999999"},
+                    headers={header: "203.0.113.7"},
+                )
+                assert blocked.status_code == 403
+                assert blocked.json()["detail"] == "access_code_required"

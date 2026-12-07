@@ -15,6 +15,8 @@ const mute = el<HTMLButtonElement>("mute");
 const access = el<HTMLFormElement>("access-form");
 const fakeForm = el<HTMLFormElement>("fake-form");
 const audioButton = el<HTMLButtonElement>("enable-audio");
+const phoneForm = el<HTMLFormElement>("phone-form");
+const phoneButton = el<HTMLButtonElement>("phone-call");
 let room: Room | undefined;
 let mic: LocalAudioTrack | undefined;
 let session:
@@ -141,6 +143,12 @@ const messages: Record<string, string> = {
     "Please pause and try a shorter utterance (under 30 seconds).",
   project_unavailable:
     "The project information failed its checks. Ask the operator to fix it, then start again.",
+  phone_calls_not_configured:
+    "Phone calls are not set up. Add SIP_TRUNK_ID and restart the services.",
+  call_not_answered: "The call was not answered, was busy, or was rejected.",
+  call_start_failed: "The call could not be started. Try again.",
+  access_code_required:
+    "Phone calls from a public address need DEMO_ACCESS_CODE to be set. Set it, or open the page on this machine.",
   cleanup_pending:
     "Microphone stopped. Cloud cleanup is pending; capacity stays reserved until cleanup succeeds.",
 };
@@ -271,7 +279,8 @@ async function sync() {
     }
   } catch (err) {
     if (session === current) {
-      error((err as Error).message);
+      // A phone call's session disappears when either side hangs up; that is a normal end.
+      if (current.mode !== "phone") error((err as Error).message);
       await stop();
     }
   } finally {
@@ -328,7 +337,7 @@ async function stop() {
     }
   }
   ending = false;
-  start.disabled = !enabled || starting;
+  start.disabled = phoneButton.disabled = !enabled || starting;
   renderCalls();
 }
 access.addEventListener("submit", async (event) => {
@@ -341,7 +350,7 @@ access.addEventListener("submit", async (event) => {
     el<HTMLInputElement>("code").value = "";
     access.hidden = true;
     enabled = true;
-    start.disabled = false;
+    start.disabled = phoneButton.disabled = false;
   } catch (err) {
     error((err as Error).message);
   }
@@ -349,7 +358,7 @@ access.addEventListener("submit", async (event) => {
 start.addEventListener("click", async () => {
   if (starting || session) return;
   starting = true;
-  start.disabled = true;
+  start.disabled = phoneButton.disabled = true;
   end.disabled = false;
   renderCalls();
   error("");
@@ -477,7 +486,45 @@ start.addEventListener("click", async () => {
     await stop();
   } finally {
     starting = false;
-    if (!session && !ending) start.disabled = !enabled;
+    if (!session && !ending) start.disabled = phoneButton.disabled = !enabled;
+  }
+});
+// The agent rings a phone instead of talking to this browser. The page only shows the call's
+// state; the conversation happens on the phone, and End hangs up.
+phoneForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (starting || session) return;
+  const digits = el<HTMLInputElement>("phone")
+    .value.replace(/[\s-]/g, "")
+    .replace(/^(\+?91|0)(?=\d{10}$)/, "");
+  if (!/^\d{10}$/.test(digits)) {
+    error("Enter a 10-digit Indian phone number.");
+    return;
+  }
+  starting = true;
+  start.disabled = phoneButton.disabled = true;
+  renderCalls();
+  error("");
+  // No cancel while it rings: the server keeps dialling, so End is offered once answered.
+  el("connection").textContent = `Ringing +91 ${digits}…`;
+  try {
+    if (openAccess) await unlockOpenAccess();
+    const created = await api("/voice/phone-calls", "POST", {
+      to: `+91${digits}`,
+      call: callType,
+    });
+    session = created;
+    end.disabled = false;
+    el("connection").textContent = "On the phone call";
+    el("listening").textContent = "Phone";
+    el("response").textContent = "In conversation";
+    timer = setInterval(() => void sync(), 2000);
+  } catch (err) {
+    if ((err as Error).name !== "AbortError") error((err as Error).message);
+    await stop();
+  } finally {
+    starting = false;
+    if (!session && !ending) start.disabled = phoneButton.disabled = !enabled;
   }
 });
 end.addEventListener("click", () => void stop());
@@ -573,7 +620,7 @@ let openAccess = false;
 async function unlockOpenAccess(signal?: AbortSignal) {
   await api("/voice/access", "POST", { code: "" }, signal);
   openAccess = enabled = true;
-  start.disabled = starting || !!session;
+  start.disabled = phoneButton.disabled = starting || !!session;
 }
 api("/health")
   .then(async (health) => {
@@ -582,6 +629,7 @@ api("/health")
     el("connection").textContent =
       health.status === "ready" ? "Ready when you are" : "Setup required";
     diagnostic(health);
+    phoneForm.hidden = !health.phone;
     await loadCalls().catch(() => {});
     if (health.status !== "ready")
       error(

@@ -25,7 +25,7 @@ src/policy_plane/  Tenant policy and project facts: schema, checks, price freshn
 src/crm/           CRM backend, being built (docs/specs/crm-build-plan.md): phase 1 foundation
 src/browser/       TypeScript client (Vite)
 projects/          Tenant policy, project facts, and source documents, per tenant and project
-scripts/           voice: start/stop every voice service; run-asr, run-tts and run-llm: the
+scripts/           voice: start/stop every voice service; call: ring a phone; run-asr, run-tts and run-llm: the
                    local model servers; crm-db, run-crm-api, run-crm-worker: the CRM
 migrations/        CRM database migrations (Alembic, run as the owner role)
 voices/            Reference recordings for the TTS voice (git-ignored)
@@ -89,16 +89,19 @@ Copy `.env.example` to `.env` and fill it in. Settings are read from `.env` in t
 |---|---|
 | `VOICE_MODE` | `fake` (text turns, no credentials) or `live` (browser WebRTC) |
 | `PUBLIC_ORIGIN` | Exact origin the browser uses, e.g. `http://localhost:8000` or the tunnel's `https://…` URL; state-changing requests from other origins are rejected |
-| `DEMO_ACCESS_CODE` | Optional operator-issued code, at least 16 characters. Empty means open access: the page unlocks itself and anyone who can reach it may start a session |
+| `DEMO_ACCESS_CODE` | Optional operator-issued code, at least 6 characters (guesses are limited to 100 a minute). Empty means open access: the page unlocks itself and anyone who can reach it may start a session |
 | `INTERNAL_SECRET` | Shared API/worker secret, at least 32 characters; identical in both processes |
 | `INTERNAL_API_URL` | Where the worker reaches the API (default `http://127.0.0.1:8000`) |
 | `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET` | LiveKit Cloud project (live) |
 | `GEMMA_URL`, `GEMMA_HEALTH_URL`, `GEMMA_MODEL` | Local Gemma recognition server from `scripts/run-asr` (live) |
 | `LLM_URL`, `LLM_HEALTH_URL`, `LLM_API_KEY`, `LLM_MODEL` | Chat LLM: local `scripts/run-llm` (default) or any OpenAI-compatible endpoint (live) |
 | `QWEN_URL`, `QWEN_HEALTH_URL`, `QWEN_MODEL`, `QWEN_VOICE` | Local TTS server from `scripts/run-tts`, and a voice name from `voices/` (live) |
+| `SIP_TRUNK_ID` | Optional LiveKit outbound SIP trunk (`ST_…`) for phone calls; empty disables them (see [Call a phone](#call-a-phone)) |
+| `VOBIZ_SIP_DOMAIN`, `VOBIZ_USERNAME`, `VOBIZ_PASSWORD`, `VOBIZ_NUMBER` | Only for `scripts/test-vobiz-call`: the Vobiz outbound trunk's own SIP domain, its credential, and a number on the account |
 | `PROJECT_DIR` | Optional project the agent answers about, such as `projects/ats-homekraft/grandstand` (live). Empty keeps the generic demo prompt |
 | `VAD_*` | Turn-boundary timings; see `.env.example` for defaults |
 | `TTS_PREBUFFER_MS` | Audio gathered before a reply sentence plays while the reply model is still writing (default 500, 0 disables). The LLM and TTS share the GPU; without it synthesis fell behind real time and words broke mid-way |
+| `SILENCE_NUDGE_MS` | How long the caller may stay quiet after the agent speaks before it checks they can hear (default 5000, 0 disables). A second silence ends the call as `NO_RESPONSE`; see [call-script.md](docs/specs/call-script.md#caller-silence) |
 | `CALL_RECORDS_DIR`, `CALL_RECORDS_DAYS` | Optional local call records for review, such as `.calls`, kept 7 days by default; empty disables them (see [Call records](#call-records)) |
 
 `GET /health` reports `missing_configuration` with the missing keys, or each component as `ready`, `unavailable`, `model_not_loaded`, or `model_not_found`. It never returns secrets.
@@ -200,6 +203,30 @@ that call. The scripts and how to add a call type are in
 [docs/specs/call-script.md](docs/specs/call-script.md).
 
 Only one session can be active; a second Start returns "busy". Use a headset for acceptance runs; speaker playback relies on browser echo cancellation.
+
+## Call a phone
+
+For testing, the agent can ring a phone number through a SIP trunk instead of waiting for a browser. LiveKit dials the number and the answered phone joins the room as the caller. One call at a time, same as the browser.
+
+1. Create an outbound SIP trunk with a provider and put its details in `.env` (`VOBIZ_*` for [Vobiz](https://vobiz.ai/docs/integrations/livekit)).
+2. Prove the phone path without the agent (verified with a Vobiz trial number): the phone rings, and answering gives ten seconds of silence. It creates the LiveKit trunk on first run and prints its ID.
+
+   ```bash
+   .venv/bin/python scripts/test-vobiz-call +91XXXXXXXXXX
+   ```
+
+3. Set `SIP_TRUNK_ID` in `.env` to the printed ID and restart the services (`scripts/voice down`, then `scripts/voice up`).
+4. Have the agent place the call (not yet verified on a real call). An optional second argument is a call type from `GET /voice/calls`.
+
+   ```bash
+   .venv/bin/python scripts/call +91XXXXXXXXXX
+   ```
+
+The page offers the same thing: when `SIP_TRUNK_ID` is set, a "Call phone" form appears under the call type selector. Enter a 10-digit Indian number, pick the call type, and press Call phone; the page shows "Ringing", then "On the phone call", and End hangs up. The conversation happens on the phone, so the page shows no transcript; review it afterwards with the [call records](#call-records). The form only dials `+91` numbers. With no `DEMO_ACCESS_CODE`, it works only when the page is opened on this machine, never through a tunnel such as ngrok or cloudflared, so a stranger with the link cannot make it dial.
+
+The script calls `POST /internal/calls`, which is loopback-only and needs `INTERNAL_SECRET`. The agent starts speaking once the phone is answered, and the call ends when either side hangs up. An unanswered, busy or rejected call returns `call_not_answered` with the SIP status.
+
+Known limits: phone audio is 8 kHz, and the recognition and turn timings were tuned on browser audio; there is no answering-machine detection; only call numbers that have agreed to be called.
 
 ## Project facts (verified)
 

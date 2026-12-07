@@ -126,3 +126,9 @@ def test_backchannel_threshold_must_sit_between_barge_in_and_two_seconds(setting
     assert "vad timing limits" in settings.missing()
     settings.vad_backchannel_ms = 700
     assert "vad timing limits" not in settings.missing()
+
+
+@pytest.mark.parametrize("wait_ms, valid", [(0, True), (5000, True), (1000, False), (40000, False)])
+def test_silence_wait_is_off_or_between_two_and_thirty_seconds(settings, wait_ms, valid):
+    settings.silence_nudge_ms = wait_ms
+    assert ("silence_nudge_ms (0, or 2000 to 30000)" not in settings.missing()) is valid

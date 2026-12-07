@@ -9,6 +9,7 @@ import httpx
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from livekit import api as livekit_api
 from pydantic import BaseModel, Field
 
 from policy_plane.loader import PolicyError, load_project
@@ -32,6 +33,17 @@ class Access(BaseModel):
 
 class StartSession(BaseModel):
     # A call type id from GET /voice/calls; empty or unknown falls back to the default.
+    call: str = Field(default="", max_length=64, pattern=r"^[a-z0-9-]*$")
+
+
+class PhoneCall(BaseModel):
+    to: str = Field(pattern=r"^\+[1-9][0-9]{7,14}$")  # E.164
+    call: str = Field(default="", max_length=64, pattern=r"^[a-z0-9-]*$")
+
+
+class BrowserPhoneCall(BaseModel):
+    # Indian numbers only from the page, so an exposed page cannot run up international calls.
+    to: str = Field(pattern=r"^\+91[0-9]{10}$")
     call: str = Field(default="", max_length=64, pattern=r"^[a-z0-9-]*$")
 
 
@@ -200,6 +212,7 @@ def create_app(settings: Settings | None = None, rooms=None) -> FastAPI:
             "components": components,
             "mode": s.voice_mode,
             "access": access,
+            "phone": s.voice_mode == "live" and bool(s.sip_trunk_id),
         }
 
     @app.post("/voice/access")
@@ -217,7 +230,7 @@ def create_app(settings: Settings | None = None, rooms=None) -> FastAPI:
         mine.append(now)
         # Open access (no code configured) still issues the cookie identifying the session owner.
         code = s.demo_access_code
-        if code and (len(code) < 16 or not hmac.compare_digest(body.code, code)):
+        if code and (len(code) < 6 or not hmac.compare_digest(body.code, code)):
             raise HTTPException(401, "invalid_access_code")
         token = secrets.token_urlsafe(32)
         identities[token] = now + 3600
@@ -308,6 +321,54 @@ def create_app(settings: Settings | None = None, rooms=None) -> FastAPI:
             raise HTTPException(404)
         await r.engine.submit(text=body.text)
         return {"ok": True}
+
+    async def place_call(owner_id: str, to: str, call: str, reason: bool) -> dict:
+        """Ring `to` through the SIP trunk and put the agent on the call once answered."""
+        if s.voice_mode != "live" or not media or not s.sip_trunk_id:
+            raise HTTPException(503, "phone_calls_not_configured")
+        if (await health())["status"] != "ready":
+            raise HTTPException(503, "dependencies_not_ready")
+        try:
+            r = await sessions.reserve(owner_id, phone=True)
+        except RuntimeError as exc:
+            raise HTTPException(409, "busy") from exc
+        r.call = call
+        try:
+            async with asyncio.timeout(15):
+                await media.create(r)
+            async with asyncio.timeout(60):
+                await media.dial(r, to)
+        except Exception as exc:
+            try:
+                await finish(r)
+            except Exception:
+                r.ending = True
+            if isinstance(exc, livekit_api.SipCallError):
+                detail = f"call_not_answered: {exc}" if reason else "call_not_answered"
+                raise HTTPException(502, detail) from exc
+            raise HTTPException(503, "call_start_failed") from exc
+        return {"id": r.id, "mode": "phone", "call": r.call}
+
+    @app.post("/voice/phone-calls", status_code=201)
+    async def browser_phone_call(body: BrowserPhoneCall, request: Request):
+        """The page's "Call phone": the caller owns the session and can end it like any other."""
+        identity = owner(request)
+        # Without an access code anyone reaching the page could make it dial; allow that only
+        # on this machine, never through a public tunnel or from another machine.
+        tunneled = (
+            not request.client
+            or request.client.host not in LOOPBACK
+            or "cf-connecting-ip" in request.headers
+            or "x-forwarded-for" in request.headers  # ngrok and other proxies
+        )
+        if not s.demo_access_code and tunneled:
+            raise HTTPException(403, "access_code_required")
+        return await place_call(identity, body.to, body.call, reason=False)
+
+    @app.post("/internal/calls", status_code=201)
+    async def phone_call(body: PhoneCall, request: Request):
+        internal(request)
+        return await place_call("phone", body.to, body.call, reason=True)
 
     @app.post("/internal/worker")
     async def worker_heartbeat(body: Heartbeat, request: Request):

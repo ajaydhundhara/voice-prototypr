@@ -50,6 +50,26 @@
           ><button id="mute" class="secondary" disabled>Mute</button
           ><button id="end" class="secondary" disabled>End</button>
         </div>
+        <form id="phone-form" hidden>
+          <label for="phone">Or have the agent call a phone (India)</label>
+          <div class="row">
+            <span class="prefix" aria-hidden="true">+91</span
+            ><input
+              id="phone"
+              type="tel"
+              inputmode="numeric"
+              autocomplete="off"
+              required
+              maxlength="16"
+              placeholder="10-digit number"
+              aria-describedby="phone-hint"
+            /><button id="phone-call" disabled>Call phone</button>
+          </div>
+          <p class="hint" id="phone-hint">
+            Uses the call type selected above. Only call numbers that have
+            agreed to be called.
+          </p>
+        </form>
         <button id="enable-audio" class="secondary" hidden>Enable sound</button>
         <p class="hint">
           Hindi, English, or a little of both. Use a headset for the clearest

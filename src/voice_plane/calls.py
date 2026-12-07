@@ -34,6 +34,9 @@ class Turn:
     llm: list[dict] = field(default_factory=list)
     asr: list[dict] = field(default_factory=list)
     backchannels: int = 0
+    # Silences waited out after the agent spoke, each answered with the nudge or goodbye.
+    silences: list[float] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
     actions: list[str] = field(default_factory=list)
 
 
@@ -137,6 +140,11 @@ def _event(call: Call, e: dict):
         call.outcome = str(e.get("outcome") or "")
     elif kind == "action_requested":
         turn.actions.append(str(e.get("action")))
+    elif kind == "silence":
+        turn.silences.append(float(e.get("waited_ms") or 0))
+    elif kind in ("speech_ignored", "speech_deferred"):
+        verb = "ignored" if kind == "speech_ignored" else "held until the opening ended"
+        turn.notes.append(f"caller speech {verb} ({e.get('reason')})")
     elif kind == "error":
         turn.errors.append(str(e.get("code")))
 
@@ -258,9 +266,11 @@ def _summary(call: Call) -> list[str]:
         )
     interruptions = sum(len(t.interruptions) for t in call.turns.values())
     backchannels = sum(t.backchannels for t in call.turns.values())
+    silences = sum(len(t.silences) for t in call.turns.values())
     errors = [f"{e} (turn {t.number})" for t in call.turns.values() for e in t.errors]
     lines.append(
         f"Interruptions {interruptions} · backchannels {backchannels} · "
+        f"caller silences {silences} · "
         f"errors {len(errors)}{': ' + ', '.join(errors) if errors else ''}"
     )
     start, end = s.get("cache") or {}, call.server_end.get("cache") or {}
@@ -339,6 +349,8 @@ def render(call: Call) -> str:
         notes += [f"action owed: {a}" for a in turn.actions]
         if turn.backchannels:
             notes.append(f"{turn.backchannels} backchannel(s) ignored")
+        notes += [f"caller silent {_ms(ms)} ms" for ms in turn.silences]
+        notes += turn.notes
         if notes:
             lines.append("  Events: " + "; ".join(notes))
         lines.append("")

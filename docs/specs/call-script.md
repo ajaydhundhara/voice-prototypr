@@ -96,10 +96,68 @@ on one yet** (see [Implementation gaps](#implementation-gaps)).
 | `human_callback_requested` | `QUERY_FORWARDED` | Call 2: the question needs the sales team and nothing else is asked |
 | — | `NOT_INTERESTED` | Either call: the customer is not interested |
 | — | `FOLLOW_UP_LATER` | Call 2: the customer wants to be approached again later |
+| — | `NO_RESPONSE` | Either call: the customer stays silent twice (see [Caller silence](#caller-silence)) |
 
 Each is the last line of a call: the engine emits `action_requested`, then `call_ended` with
 the outcome, and hangs up. **Nothing acts on an action yet** — see
 [Implementation gaps](#implementation-gaps).
+
+## Caller speech during the opening
+
+Added 2026-11-15. On two phone calls (records `5d4d858d` and `12605100`) the caller's "Hello"
+on picking up ended just as the opening began. It started a turn, cut the opening off after
+0.3–1.4 s, and the caller never heard who was calling or why; the reply model went straight
+to its next step.
+
+The opening now plays to its end whatever the caller says, unless their audio is lost:
+
+| Caller speech | What happens |
+| --- | --- |
+| Starts before the opening plays, or within 1.5 s of it starting | A pickup greeting: dropped (`speech_ignored`, reason `pickup_greeting`), no turn |
+| Starts later in the opening | An answer to it: held (`speech_deferred`), and answered as the first turn once the opening ends |
+| Long enough to count as a barge-in | Ignored until the opening ends; the opening is not interrupted |
+
+The guard runs from the moment the worker is ready for the caller, so speech while the
+phone line settles is dropped too. The silence wait (below) starts only once the opening has
+finished. A caller who talks over the whole opening is heard at its end, not during it.
+
+## Caller silence
+
+Added 2026-11-15. Before it, a caller who went quiet heard nothing back: call records showed
+gaps of 7–10 s after the agent spoke, and one call where 25 s of silence followed a clarify
+line before the caller hung up.
+
+When the agent has finished speaking and the caller says nothing for `SILENCE_NUDGE_MS`
+(default 5 s), the agent says the tenant's `call_script.silence.nudge`. A second silence
+says `silence.goodbye` and ends the call with outcome `NO_RESPONSE` (end reason
+`caller_silent`). Both lines are pre-rendered and spoken from the phrase cache; the reply
+model is not involved, but each line joins the last assistant turn of its history as it
+plays, so the model knows it was said.
+
+| | Effect on the wait |
+| --- | --- |
+| The agent finishes any line (opening, reply, clarify, nudge) | The wait starts |
+| The caller starts speaking | The wait stops; however long they talk, there is no nudge |
+| A backchannel, or speech discarded as too long | The wait restarts from the end of that speech |
+| The caller completes a turn | The silence count goes back to zero |
+| The caller speaks over the goodbye | The call goes on |
+| The caller's audio is lost (browser reconnecting) | No nudge until they are heard again |
+| An ending line was spoken | No nudge; the call is finishing |
+
+```yaml
+call_script:
+  silence:
+    nudge: क्या मेरी आवाज़ आ रही है?
+    goodbye: लगता है अभी बात नहीं हो पा रही है। आपके समय के लिए धन्यवाद जी।
+```
+
+Without `silence` the worker uses the same two lines. Each is held to two sentences.
+`SILENCE_NUDGE_MS=0` turns it off. Checked on a phone call the same day (record
+`12605100`): the nudge came 5.0 s after the reply ended, the goodbye 5.0 s after the nudge,
+a 256 ms sound during the goodbye was ignored as a backchannel, and the call ended as
+`NO_RESPONSE`. Not covered: a caller who asked the agent to hold (एक
+मिनट) gets the nudge after the same wait, and silence before the opening plays (a phone
+still connecting) starts no wait.
 
 ---
 

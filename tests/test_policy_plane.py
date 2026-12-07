@@ -337,3 +337,14 @@ def test_indian_rupee_grouping():
     assert inr(500_000 * 100) == "Rs 5,00,000"
     assert inr(999 * 100) == "Rs 999"
     assert inr(1234) == "Rs 12.34"
+
+
+def test_silence_lines_are_tenant_data_and_fit_the_speech_gate(grandstand):
+    tenant, _ = grandstand
+    assert tenant.call_script.silence.nudge == "क्या मेरी आवाज़ आ रही है?"
+    data = yaml.safe_load((GRANDSTAND.parent / "tenant.yaml").read_text(encoding="utf-8"))
+    data["call_script"]["silence"]["goodbye"] = "पहला वाक्य। दूसरा वाक्य। तीसरा वाक्य।"
+    with pytest.raises(PolicyError, match="silence lines longer than two sentences"):
+        parse_tenant(data)
+    del data["call_script"]["silence"]
+    assert parse_tenant(data).call_script.silence is None

@@ -24,7 +24,7 @@ from .adapters import PROMPT, Gemma, HostedLLM, Qwen
 from .config import Settings
 from .contracts import PCM, ScriptEnd
 from .endpoint import Endpointer
-from .engine import CLARIFY, DISCLOSURE, SHORTER, Engine, split_sentences
+from .engine import CLARIFY, DISCLOSURE, GOODBYE, NUDGE, SHORTER, Engine, split_sentences
 from .health import dependencies
 from .inputs import InputTracks
 from .observe import CallRecord, Machine, local_servers, prune, server_info
@@ -34,6 +34,8 @@ from .speech import HarnessValidator
 
 s = Settings()
 PHRASE_CACHE = Path(".cache/tts")
+# Pause between a phone being answered and the opening line.
+PHONE_SETTLE_S = 1.0
 # Bump when TTS sampling or the pronunciation rules change, so cached phrases are re-rendered.
 PHRASE_VERSION = "greedy-t0-rp1.1/pronounce-v1"
 
@@ -49,13 +51,20 @@ class CallSetup:
     steps: tuple[str, ...] = ()
     # Lines the reply model speaks verbatim to finish the call.
     ends: tuple[ScriptEnd, ...] = ()
+    # Spoken when the caller goes quiet: the nudge, then the goodbye that ends the call.
+    silence: tuple[str, str] = (NUDGE, GOODBYE)
 
     def pronounce(self, text: str) -> str:
         return pronounce(text, self.pronunciations)
 
     def fixed_lines(self) -> list[str]:
         """Sentences spoken verbatim from the phrase cache on calls, as sent to the TTS."""
-        verbatim = [*(self.openings or (self.opening,)), *self.steps, *(e.line for e in self.ends)]
+        verbatim = [
+            *(self.openings or (self.opening,)),
+            *self.steps,
+            *(e.line for e in self.ends),
+            *self.silence,
+        ]
         spoken = [s for line in verbatim for s in split_sentences(line)]
         lines = [*spoken, SHORTER, split_sentences(CLARIFY)[0]]
         return [self.pronounce(line) for line in lines]
@@ -71,6 +80,7 @@ def call_setup(now: datetime, call: str | None = None) -> CallSetup:
     call_type = tenant.call_script.call(call)
     line, instructions = instructions_for(project, tenant, now.date(), now, call)
     lines = spoken(project, tenant, call_type)
+    quiet = tenant.call_script.silence
     return CallSetup(
         instructions,
         line,
@@ -80,6 +90,7 @@ def call_setup(now: datetime, call: str | None = None) -> CallSetup:
         tuple(
             ScriptEnd(lines[name], end.outcome, end.action) for name, end in call_type.ends.items()
         ),
+        (quiet.nudge, quiet.goodbye) if quiet else (NUDGE, GOODBYE),
     )
 
 
@@ -214,6 +225,7 @@ async def entrypoint(ctx: JobContext):
             voice=s.qwen_voice,
             llm_host=urlparse(s.llm_url).netloc,
             vad={k: v for k, v in s.model_dump().items() if k.startswith("vad_")},
+            silence_nudge_ms=s.silence_nudge_ms,
             **await server_info(client, s.llm_url),
         )
         servers = await local_servers({"asr": s.gemma_url, "llm": s.llm_url, "tts": s.qwen_url})
@@ -249,9 +261,13 @@ async def entrypoint(ctx: JobContext):
         phrases=phrase_cache(tts),
         script_lines=setup.steps if setup else (),
         ends=setup.ends if setup else (),
-        on_end=lambda: end("script_complete"),
+        on_end=end,
         prebuffer_s=s.tts_prebuffer_ms / 1000,
+        silence_s=s.silence_nudge_ms / 1000,
+        silence_lines=setup.silence if setup else (NUDGE, GOODBYE),
     )
+    # A phone caller says "hello" as they pick up; it must not start a turn before the opening.
+    engine.expect_opening()
 
     async def capture(track):
         stream = rtc.AudioStream(track, sample_rate=16000, num_channels=1, capacity=50)
@@ -265,6 +281,7 @@ async def entrypoint(ctx: JobContext):
                     speaking = engine.state == "speaking"
                     for result in endpoint.feed(frame.data.tobytes(), event.probability, speaking):
                         if result.kind == "speech_started":
+                            engine.caller_started()
                             await engine.event("listening_state", state="hearing_speech")
                         elif result.kind == "interrupt":
                             await engine.interrupt()
@@ -276,7 +293,9 @@ async def entrypoint(ctx: JobContext):
                                 "metric", name="backchannel_ms", value=result.speech_ms
                             )
                             await engine.event("listening_state", state="listening")
+                            engine.caller_stopped()
                         elif result.kind == "discarded":
+                            engine.caller_stopped()
                             await engine.say(SHORTER)
                             await engine.event("listening_state", state="listening")
                         elif result.kind == "utterance":
@@ -310,17 +329,39 @@ async def entrypoint(ctx: JobContext):
             await stream.aclose()
 
     async def lost_input():
+        engine.pause_silence()
         await engine.interrupt("connection_lost")
         endpoint.reset()
 
     inputs = InputTracks(capture, lost_input)
 
+    browser, phone = "browser-" + sid, "phone-" + sid
+
     def browser_microphone(track, publication, participant) -> bool:
+        """The caller's audio: the browser microphone, or the phone line of a SIP call."""
+        if track.kind != rtc.TrackKind.KIND_AUDIO:
+            return False
+        if participant.identity == phone:
+            return True
         return (
-            participant.identity == "browser-" + sid
-            and track.kind == rtc.TrackKind.KIND_AUDIO
+            participant.identity == browser
             and publication.source == rtc.TrackSource.SOURCE_MICROPHONE
         )
+
+    async def caller_ready() -> bool:
+        """Wait for the caller; on a phone call, until the phone is answered, not just ringing.
+        True when the caller is on a phone."""
+        while True:
+            for participant in ctx.room.remote_participants.values():
+                if participant.identity == browser:
+                    return False
+                if participant.identity == phone:
+                    status = participant.attributes.get("sip.callStatus")
+                    if status == "active":
+                        return True
+                    if status == "hangup":
+                        raise RuntimeError("call_not_answered")
+            await asyncio.sleep(0.1)
 
     def existing_microphones():
         for participant in ctx.room.remote_participants.values():
@@ -335,15 +376,17 @@ async def entrypoint(ctx: JobContext):
             inputs.subscribed(track)
 
     def track_unsubscribed(track, publication, participant):
-        if participant.identity == "browser-" + sid:
+        if participant.identity in (browser, phone):
             inputs.suspend_soon()
 
     def participant_disconnected(participant):
-        if participant.identity == "browser-" + sid:
+        if participant.identity == phone:
+            end("caller_hung_up")  # a phone cannot reconnect
+        elif participant.identity == browser:
             inputs.participant_left()
 
     def participant_connected(participant):
-        if participant.identity == "browser-" + sid:
+        if participant.identity == browser:
             inputs.participant_joined()
 
     ctx.room.on("track_subscribed", track_subscribed)
@@ -382,18 +425,24 @@ async def entrypoint(ctx: JobContext):
         await ctx.connect(auto_subscribe=AutoSubscribe.AUDIO_ONLY)
         track = rtc.LocalAudioTrack.create_audio_track("assistant", playback.source)
         await ctx.room.local_participant.publish_track(
-            track, rtc.TrackPublishOptions(source=rtc.TrackSource.SOURCE_MICROPHONE)
+            track,
+            # Send audio continuously (no DTX, no redundancy): on phone calls, words after a
+            # pause went missing between LiveKit and the handset. A trial, not a proven fix.
+            rtc.TrackPublishOptions(source=rtc.TrackSource.SOURCE_MICROPHONE, dtx=False, red=False),
         )
         heartbeat_task = asyncio.create_task(heartbeat())
         # Subscription can precede callback setup.
         for microphone in existing_microphones():
             inputs.subscribed(microphone)
-        async with asyncio.timeout(30):
-            await ctx.wait_for_participant(identity="browser-" + sid)
+        async with asyncio.timeout(75):  # a phone may ring for up to 40 s
+            on_phone = await caller_ready()
         if setup is None:
             await engine.event("error", code="project_unavailable")
             end("project_unavailable")
             return
+        if on_phone:
+            # The first words after answer were the most often lost; let the line settle.
+            await asyncio.sleep(PHONE_SETTLE_S)
         await engine.event("listening_state", state="listening")
         await engine.open(setup.opening)
         await stop.wait()

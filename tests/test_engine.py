@@ -3,9 +3,10 @@ import time
 
 import pytest
 
+from voice_plane import engine as engine_module
 from voice_plane.adapters import FakeASR, FakeLLM, FakeTTS
 from voice_plane.contracts import PCM, ScriptEnd, Transcript
-from voice_plane.engine import HISTORY_KEPT, HISTORY_MESSAGES, Engine
+from voice_plane.engine import HISTORY_KEPT, HISTORY_MESSAGES, Engine, split_sentences
 from voice_plane.speech import HarnessValidator
 
 
@@ -393,7 +394,7 @@ async def test_script_end_line_finishes_the_call_and_requests_its_action():
             Playback(),
             emit,
             ends=(end,),
-            on_end=lambda: ended.append(text),
+            on_end=lambda reason: ended.append(reason),
         )
 
     answer = engine("इसमें साढ़े तीन BHK हैं। और कोई सवाल?")
@@ -404,7 +405,7 @@ async def test_script_end_line_finishes_the_call_and_requests_its_action():
     finished = engine("मैं आपको ब्रोशर भेज रही हूं। सेल्स टीम  जल्द संपर्क करेगी!")
     await finished.submit(text="bas itna hi")
     await finished.task
-    assert len(ended) == 1
+    assert ended == ["script_complete"]
     assert [e["action"] for e in events if e["type"] == "action_requested"] == ["send_brochure"]
     assert [e["outcome"] for e in events if e["type"] == "call_ended"] == ["BROCHURE_SENT"]
 
@@ -549,3 +550,218 @@ async def test_audio_arriving_after_playback_ran_dry_is_recorded_as_a_stall():
     stall = [e for e in events if e.get("name") == "playback_stall_ms"]
     assert len(stall) == 1 and stall[0]["count"] == 1
     assert 80 <= stall[0]["value"] <= 300
+
+
+def quiet_engine(silence_s=0.03, **kwargs):
+    """An engine whose caller-silence wait is short enough to run in a test."""
+    events, ended = [], []
+
+    async def emit(event):
+        events.append(event)
+
+    engine = Engine(
+        "session",
+        FakeASR(),
+        kwargs.pop("llm", None) or FakeLLM(),
+        FakeTTS(),
+        HarnessValidator(),
+        Playback(),
+        emit,
+        on_end=ended.append,
+        silence_s=silence_s,
+        silence_lines=("क्या मेरी आवाज़ आ रही है?", "धन्यवाद जी। फिर बात करेंगे।"),
+        **kwargs,
+    )
+    return engine, events, ended
+
+
+def silences(events):
+    return [e["count"] for e in events if e["type"] == "silence"]
+
+
+async def until(condition):
+    """Poll for a condition the engine reaches on its own timers."""
+    async with asyncio.timeout(1):
+        while not condition():  # noqa: ASYNC110 - the engine exposes no event to wait on
+            await asyncio.sleep(0.002)
+
+
+async def finished(engine):
+    """Wait for whatever the engine is speaking to finish."""
+    if engine.task:
+        await engine.task
+
+
+def spoken_lines(events):
+    return [e["text"] for e in events if e["type"] == "segment_emitted"]
+
+
+async def test_a_silent_caller_is_nudged_then_the_call_ends_as_no_response():
+    engine, events, ended = quiet_engine()
+    await engine.open("नमस्ते जी।")
+    await until(lambda: silences(events) == [1])
+    await finished(engine)
+    assert spoken_lines(events) == ["नमस्ते जी।", "क्या मेरी आवाज़ आ रही है?"]
+    assert not ended
+    await until(lambda: ended)
+    assert spoken_lines(events)[2:] == ["धन्यवाद जी।", "फिर बात करेंगे।"]
+    assert ended == ["caller_silent"]
+    assert [e["outcome"] for e in events if e["type"] == "call_ended"] == ["NO_RESPONSE"]
+    # The reply model is told what was said: the lines join the opening turn, keeping the
+    # roles alternating.
+    assert engine.history == [
+        {
+            "role": "assistant",
+            "content": "नमस्ते जी। क्या मेरी आवाज़ आ रही है? धन्यवाद जी। फिर बात करेंगे।",
+        }
+    ]
+    # Nothing follows the goodbye.
+    await asyncio.sleep(0.1)
+    assert silences(events) == [1, 2]
+    await engine.close()
+
+
+async def test_caller_speech_stops_the_wait_and_a_completed_turn_resets_the_count():
+    engine, events, ended = quiet_engine()
+    await engine.open("नमस्ते जी।")
+    await finished(engine)
+    engine.caller_started()  # the caller is talking, however long it takes
+    await asyncio.sleep(0.1)
+    assert silences(events) == []
+    await engine.submit(audio=b"\x00\x00")
+    await until(lambda: silences(events) == [1])  # one silence after the reply: the nudge
+    await finished(engine)
+    await engine.submit(audio=b"\x00\x00")  # the caller answered, so the count restarts
+    await until(lambda: len(silences(events)) == 2)
+    assert silences(events) == [1, 1]
+    await engine.close()
+    assert not ended
+
+
+async def test_a_backchannel_does_not_count_as_a_turn_but_restarts_the_wait():
+    engine, events, ended = quiet_engine(silence_s=0.1)
+    await engine.open("नमस्ते जी।")
+    await finished(engine)
+    started = time.monotonic()
+    await asyncio.sleep(0.06)
+    engine.caller_started()
+    engine.caller_stopped()  # "हम्म", too short to answer
+    await until(lambda: silences(events) == [1])
+    # The wait ran from the backchannel, not from the end of the opening.
+    assert time.monotonic() - started >= 0.15
+    await engine.close()
+
+
+async def test_no_nudge_while_the_callers_audio_is_lost_or_after_a_closing_line():
+    engine, events, ended = quiet_engine()
+    await engine.open("नमस्ते जी।")
+    await finished(engine)
+    engine.pause_silence()
+    await engine.interrupt("connection_lost")
+    await asyncio.sleep(0.1)
+    assert silences(events) == []
+    await engine.close()
+
+    closing = "ठीक है जी, धन्यवाद।"
+
+    class Closing:
+        async def stream(self, history):
+            yield closing
+
+    end = ScriptEnd(closing, "NOT_INTERESTED")
+    engine, events, ended = quiet_engine(llm=Closing(), ends=(end,))
+    await engine.submit(text="nahi chahiye")
+    await finished(engine)
+    await asyncio.sleep(0.1)
+    assert ended == ["script_complete"]
+    assert silences(events) == []
+    await engine.close()
+
+
+async def test_caller_speech_over_the_goodbye_keeps_the_call_going():
+    engine, events, ended = quiet_engine()
+    await engine.open("नमस्ते जी।")
+    await until(lambda: silences(events) == [1])
+    await finished(engine)
+    engine.playback.hold = asyncio.Event()  # playback stalls, so the goodbye keeps playing
+    await until(lambda: engine.state == "speaking")
+    assert silences(events) == [1, 2]
+    engine.caller_started()
+    await engine.interrupt()
+    engine.playback.hold.set()
+    await asyncio.sleep(0.1)
+    assert not ended
+    assert not [e for e in events if e["type"] == "call_ended"]
+    await engine.close()
+
+
+async def test_silence_handling_is_off_when_its_wait_is_zero():
+    engine, events, ended = quiet_engine(silence_s=0)
+    await engine.open("नमस्ते जी।")
+    await finished(engine)
+    await asyncio.sleep(0.1)
+    assert spoken_lines(events) == ["नमस्ते जी।"]
+    await engine.close()
+
+
+OPENING = "नमस्ते जी, मैं प्रिया बोल रही हूं। क्या अभी एक मिनट बात हो सकती है?"
+
+
+async def test_a_pickup_hello_neither_cuts_the_opening_nor_starts_a_turn():
+    """Seen on a phone call: the caller's "Hello" on picking up ended as the opening began,
+    started a turn, and cut the opening off after 0.3 s, so they never heard who was calling."""
+    engine, events, ended = quiet_engine(silence_s=0)
+    engine.expect_opening()
+    engine.caller_started()  # "Hello", begun before the opening plays
+    engine.playback.hold = asyncio.Event()
+    await engine.open(OPENING)
+    await until(lambda: engine.state == "speaking")
+    await engine.interrupt()  # the endpointer's barge-in on that speech
+    await engine.submit(audio=b"\x00\x00", speech_ended_at=time.time())
+    engine.playback.hold.set()
+    await finished(engine)
+    assert spoken_lines(events) == split_sentences(OPENING)
+    assert [e["reason"] for e in events if e["type"] == "speech_ignored"] == ["pickup_greeting"]
+    assert not [e for e in events if e["type"] == "interrupted" and e["reason"] == "new_turn"]
+    assert engine.turn == 0 and engine.history == [{"role": "assistant", "content": OPENING}]
+    await engine.close()
+
+
+async def test_an_answer_during_the_opening_is_answered_once_it_ends(monkeypatch):
+    monkeypatch.setattr(engine_module, "PICKUP_GREETING_S", 0.02)
+    seen = []
+
+    class RecordingLLM:
+        async def stream(self, history):
+            seen.append(list(history))
+            yield "शुक्रिया।"
+
+    engine, events, ended = quiet_engine(silence_s=0, llm=RecordingLLM())
+    engine.playback.hold = asyncio.Event()
+    await engine.open(OPENING)
+    await asyncio.sleep(0.05)  # well into the opening
+    engine.caller_started()
+    await engine.interrupt()
+    await engine.submit(text="हां बोलिए")
+    assert [e["type"] for e in events if e["type"].startswith("speech_")] == ["speech_deferred"]
+    assert not seen
+    engine.playback.hold.set()
+    await until(lambda: seen)
+    await finished(engine)
+    assert spoken_lines(events) == [*split_sentences(OPENING), "शुक्रिया।"]
+    assert seen[0] == [
+        {"role": "assistant", "content": OPENING},
+        {"role": "user", "content": "हां बोलिए"},
+    ]
+    await engine.close()
+
+
+async def test_the_wait_for_a_silent_caller_starts_only_after_the_opening():
+    engine, events, ended = quiet_engine(silence_s=0.03)
+    engine.expect_opening()
+    await asyncio.sleep(0.06)  # the phone is still connecting: no nudge before the opening
+    assert silences(events) == []
+    await engine.open(OPENING)
+    await until(lambda: silences(events) == [1])
+    assert spoken_lines(events)[:2] == split_sentences(OPENING)
+    await engine.close()

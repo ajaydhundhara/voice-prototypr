@@ -19,6 +19,17 @@ from .speech import sentences
 DISCLOSURE = "नमस्ते, मैं एक AI वॉइस असिस्टेंट हूं। आप हिंदी या इंग्लिश में बात कर सकते हैं।"
 CLARIFY = "माफ़ कीजिए, आवाज़ समझ नहीं आई। कृपया एक बार फिर कहिए।"
 SHORTER = "कृपया अपनी बात थोड़ी छोटी करके कहिए।"
+# Spoken when the caller stays quiet after the agent has finished speaking: the nudge after
+# the first silence, the goodbye after the second, which ends the call. A tenant may replace
+# them in `call_script.silence`.
+NUDGE = "क्या मेरी आवाज़ आ रही है?"
+GOODBYE = "लगता है अभी बात नहीं हो पा रही है। आपके समय के लिए धन्यवाद जी।"
+SILENCE_STRIKES = 2
+NO_RESPONSE = "NO_RESPONSE"
+# Caller speech that starts before the opening is playing, or within this long of it starting,
+# is the caller's "hello" on picking up: it is dropped, so it cannot cut the opening off.
+# Speech that starts later in the opening is an answer to it, and waits for the opening to end.
+PICKUP_GREETING_S = 1.5
 # Dropping the oldest messages changes the prompt's prefix, and the local server's cache only
 # reuses a prefix that the next request extends: a trim costs a full prefill, measured at 9.5 s
 # against 0.24 s for an extension on a 5,000-token prompt. So the window is long enough that an
@@ -56,8 +67,10 @@ class Engine:
         phrases: Synthesizer | None = None,
         script_lines: tuple[str, ...] = (),
         ends: tuple[ScriptEnd, ...] = (),
-        on_end: Callable[[], None] | None = None,
+        on_end: Callable[[str], None] | None = None,
         prebuffer_s: float = 0.0,
+        silence_s: float = 0.0,
+        silence_lines: tuple[str, str] = (NUDGE, GOODBYE),
     ):
         """`pronounce` rewrites each sentence for synthesis only; `phrases` synthesizes fixed
         lines (opening, clarifications), typically from a cache. A completed reply that ends
@@ -69,7 +82,12 @@ class Engine:
         and the audio needs no synthesis.
         `prebuffer_s` of a sentence's audio is gathered before it starts playing while the reply
         model is still writing: both models share the GPU, synthesis then runs slower than real
-        time, and unbuffered playback ran dry mid-word."""
+        time, and unbuffered playback ran dry mid-word.
+        When the agent has finished speaking and the caller says nothing for `silence_s`
+        seconds, the first of `silence_lines` is spoken; a second silence speaks the other and
+        ends the call through `on_end("caller_silent")` with outcome NO_RESPONSE. Caller
+        speech (`caller_started`) stops the wait, and a turn the caller completes resets the
+        count. Zero disables it. `on_end` receives the reason the call finished."""
         self.session, self.asr, self.llm, self.tts = session, asr, llm, tts
         self.validator, self.playback, self.emit = validator, playback, emit
         self.pronounce, self.phrases = pronounce, phrases or tts
@@ -90,10 +108,24 @@ class Engine:
         self.carry_audio = b""
         self.carry_text: list[str] = []
         self.speech_ended_at: float | None = None
+        self.silence_s = silence_s
+        self.nudge, self.goodbye = silence_lines
+        self.silence_task: asyncio.Task | None = None
+        self.silences = 0
+        self.caller_active = False  # the caller is speaking now
+        self.silence_paused = False  # the caller's audio is lost; silence means nothing
+        self.ended = False  # an ending line has been spoken; the call is finishing
+        # Until the opening has played, caller speech neither interrupts nor answers it.
+        self.opening_guard = False
+        self.opening_at: float | None = None  # when the opening began playing
+        self.caller_since: float | None = None  # when the caller's current speech began
+        self.deferred: tuple[bytes | None, str | None, float | None] | None = None
 
     async def event(self, kind: str, **payload):
         if kind == "response_state":
             self.state = payload["state"]
+            if self.state == "idle":
+                self._wait_for_caller()
         self.sequence += 1
         await self.emit(
             {
@@ -107,7 +139,94 @@ class Engine:
             }
         )
 
+    def caller_started(self):
+        """The caller has begun speaking: they are on the line, so stop waiting on them."""
+        self.caller_active, self.silence_paused = True, False
+        self.caller_since = time.monotonic()
+        self._stop_waiting()
+
+    def expect_opening(self):
+        """Guard the call before its opening plays: on a phone, the caller says "hello" as they
+        pick up, and that must not start a turn or cut the opening off. `open` ends it."""
+        self.opening_guard = True
+
+    def caller_stopped(self):
+        """The caller's speech ended without a turn to answer (a backchannel, or speech that
+        was discarded); if the agent has nothing left to say, wait on the caller again."""
+        self.caller_active = False
+        if self.state == "idle" and (self.task is None or self.task.done()):
+            self._wait_for_caller()
+
+    def pause_silence(self):
+        """The caller's audio was lost; silence then is not the caller's, so do not nudge until
+        they are heard again."""
+        self.silence_paused, self.caller_active = True, False
+        self._stop_waiting()
+
+    def _stop_waiting(self):
+        task, self.silence_task = self.silence_task, None
+        if task and task is not asyncio.current_task():
+            task.cancel()
+
+    def _wait_for_caller(self):
+        """Start (or restart) the wait for the caller after the agent has gone quiet."""
+        self._stop_waiting()
+        if (
+            self.silence_s <= 0
+            or self.closed
+            or self.ended
+            or self.caller_active
+            or self.silence_paused
+            or self.opening_guard
+        ):
+            return
+        self.silence_task = asyncio.create_task(self._silence())
+
+    async def _silence(self):
+        await asyncio.sleep(self.silence_s)
+        # Recheck: a reply may have started, or the caller begun speaking, meanwhile.
+        busy = self.task is not None and not self.task.done()
+        if self.closed or self.ended or self.caller_active or self.state != "idle" or busy:
+            return
+        self.silence_task = None
+        self.silences += 1
+        await self.event("silence", count=self.silences, waited_ms=self.silence_s * 1000)
+        if self.silences < SILENCE_STRIKES:
+            await self.say(self.nudge, remember=True)
+        else:
+            await self.interrupt("announcement")
+            self.task = asyncio.create_task(self._goodbye(self.generation))
+            self._stop_waiting()
+
+    async def _goodbye(self, generation: int):
+        """Say the goodbye line and end the call, unless the caller speaks over it."""
+        try:
+            await self._announcement(generation, self.goodbye, remember=True, idle=False)
+        except asyncio.CancelledError:
+            raise
+        if generation != self.generation or self.closed:
+            return
+        self.ended = True
+        await self.event("call_ended", reason="caller_silent", outcome=NO_RESPONSE)
+        await self.event("response_state", state="idle")
+        if self.on_end:
+            self.on_end("caller_silent")
+
+    def _remember(self, text: str):
+        """Add a fixed line the agent spoke to the reply model's history. It joins the last
+        assistant turn, since the chat format alternates roles: a nudge after the opening or a
+        reply extends that turn rather than adding a second assistant message."""
+        if self.history and self.history[-1]["role"] == "assistant":
+            self.history[-1] = {
+                "role": "assistant",
+                "content": f"{self.history[-1]['content']} {text}",
+            }
+        else:
+            self.history.append({"role": "assistant", "content": text})
+
     async def interrupt(self, reason: str = "caller_speech"):
+        if reason == "caller_speech" and self.opening_guard:
+            return  # the opening plays to its end
         detected_at = time.time()
         started = time.perf_counter()
         prior_state = self.state
@@ -137,6 +256,11 @@ class Engine:
         """`speech_ended_at` is the wall-clock time the caller stopped speaking."""
         if self.closed:
             return
+        # The caller finished a turn, so they are on the line: the silence count starts over.
+        self.caller_active, self.silences = False, 0
+        if self.opening_guard:
+            await self._while_opening(audio, text, speech_ended_at)
+            return
         await self.interrupt("new_turn")
         self.turn += 1
         generation = self.generation
@@ -144,22 +268,72 @@ class Engine:
         if speech_ended_at is not None:
             await self.event("turn_started", speech_ended_at=speech_ended_at)
         self.task = asyncio.create_task(self._respond(generation, audio, text))
+        self._stop_waiting()
 
-    async def say(self, text: str):
+    async def say(self, text: str, remember: bool = False):
+        """Speak a fixed line; with `remember`, it is added to the reply model's history as it
+        begins playing, so the model knows it was said."""
         await self.interrupt("announcement")
-        self.task = asyncio.create_task(self._announcement(self.generation, text))
+        self.task = asyncio.create_task(self._announcement(self.generation, text, remember))
+        self._stop_waiting()
 
     async def open(self, text: str):
         """Speak the call opening and record it as the assistant's first turn. Without it the
-        reply model sees the caller's answer as the first message and opens the call again."""
+        reply model sees the caller's answer as the first message and opens the call again.
+        While it plays, caller speech does not interrupt it: a pickup "hello" is dropped, and
+        anything said later in the opening is answered once the opening has finished."""
         self.history = [{"role": "assistant", "content": text}]
-        await self.say(text)
+        self.opening_guard = True
+        await self.interrupt("announcement")
+        self.opening_at = time.monotonic()
+        self.task = asyncio.create_task(self._opening(self.generation, text))
+        self._stop_waiting()
 
-    async def _announcement(self, generation: int, text: str):
+    async def _opening(self, generation: int, text: str):
+        try:
+            await self._announcement(generation, text, idle=False)
+        finally:
+            self.opening_guard = False
+        deferred, self.deferred = self.deferred, None
+        if generation != self.generation or self.closed:
+            return
+        if deferred:
+            audio, said, ended_at = deferred
+            # A new task: submitting from inside this one would cancel it.
+            asyncio.create_task(self.submit(audio=audio, text=said, speech_ended_at=ended_at))
+        else:
+            # Idle only now that the guard is off, so the wait for the caller starts.
+            await self.event("response_state", state="idle")
+
+    async def _while_opening(
+        self, audio: bytes | None, text: str | None, speech_ended_at: float | None
+    ):
+        """Caller speech that ended before the opening finished playing."""
+        started = self.caller_since
+        if (
+            self.opening_at is None
+            or started is None
+            or started < self.opening_at + PICKUP_GREETING_S
+        ):
+            await self.event("speech_ignored", reason="pickup_greeting")
+            self.caller_stopped()
+            return
+        # An answer to the opening: keep the latest, and answer it when the opening ends.
+        if self.deferred and audio is not None and self.deferred[0]:
+            audio = self.deferred[0] + audio
+        self.deferred = (audio, text, speech_ended_at)
+        await self.event("speech_deferred", reason="opening_playing")
+        self.caller_active = False
+
+    async def _announcement(
+        self, generation: int, text: str, remember: bool = False, idle: bool = True
+    ):
+        """`idle` is False when the caller goes on to do more once the line has played."""
         try:
             for sentence in split_sentences(text):
-                await self._speak(generation, sentence, fixed=True)
-            if generation == self.generation:
+                on_audio = (lambda s=sentence: self._remember(s)) if remember else None
+                await self._speak(generation, sentence, on_audio, fixed=True)
+            if generation == self.generation and idle:
                 await self.event("response_state", state="idle")
         except asyncio.CancelledError:
             raise
@@ -327,11 +501,12 @@ class Engine:
             completed = generation == self.generation
             end = self.end_marks.get(_letters(produced[-1])) if completed else None
             if end and self.on_end:
+                self.ended = True  # no silence nudge after the closing line
                 if end.action:
                     # The line has been spoken, so the side effect it claims is now owed.
                     await self.event("action_requested", action=end.action)
                 await self.event("call_ended", reason="script_complete", outcome=end.outcome)
-                self.on_end()
+                self.on_end("script_complete")
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -368,7 +543,9 @@ class Engine:
 
     async def close(self):
         self.closed = True
+        self._stop_waiting()
         await self.interrupt("end")
         self.history.clear()
         self.carry_text.clear()
         self.carry_audio = b""
+        self.deferred = None

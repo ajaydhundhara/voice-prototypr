@@ -7,6 +7,7 @@ import pytest
 from livekit.agents.worker import ServerEnvOption
 
 from voice_plane import worker
+from voice_plane.engine import split_sentences
 
 TENANT_DIR = Path(__file__).resolve().parents[1] / "projects/ats-homekraft"
 
@@ -63,6 +64,7 @@ def test_call_without_project_uses_generic_demo(monkeypatch, settings):
     setup = worker.call_setup(datetime(2026, 9, 29, 10, tzinfo=IST))
     assert (setup.instructions, setup.opening) == (worker.PROMPT, worker.DISCLOSURE)
     assert setup.ends == () and setup.steps == ()
+    assert setup.silence == (worker.NUDGE, worker.GOODBYE)
 
 
 def test_call_with_project_opens_with_the_tenant_script(monkeypatch, settings):
@@ -94,6 +96,11 @@ def test_call_with_project_opens_with_the_tenant_script(monkeypatch, settings):
     assert all(
         any(sentence in line for line in fixed)
         for sentence in ("शुक्रिया।", "कोई बात नहीं जी।", "आप आराम से देख लीजिएगा, धन्यवाद जी।")
+    )
+    # The silence lines come from the tenant file and are pre-rendered with the rest.
+    assert setup.silence[0] == "क्या मेरी आवाज़ आ रही है?"
+    assert all(
+        any(sentence in line for line in fixed) for sentence in split_sentences(setup.silence[1])
     )
     # Tenant pronunciations apply to what is synthesized, not to the reply text.
     assert setup.pronounce("Grandstand Sector 99A mein") == "Grandstand सेक्टर निन्यानवे A mein"

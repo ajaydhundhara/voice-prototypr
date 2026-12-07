@@ -1,0 +1,98 @@
+#!/usr/bin/env python3
+"""Ring a phone through the Vobiz SIP trunk to prove the phone path, without the agent.
+
+Usage: .venv/bin/python scripts/test-vobiz-call +91XXXXXXXXXX
+
+Reads LIVEKIT_* and VOBIZ_* from .env in the working directory. The phone should ring from
+VOBIZ_NUMBER; answering gives silence, because nothing else is in the room. The LiveKit
+trunk is created once and reused on later runs.
+"""
+
+import asyncio
+import os
+import sys
+from pathlib import Path
+
+from livekit import api
+
+TRUNK_NAME = "vobiz-test"
+ROOM = "vobiz-test"
+REQUIRED = (
+    "LIVEKIT_URL",
+    "LIVEKIT_API_KEY",
+    "LIVEKIT_API_SECRET",
+    "VOBIZ_SIP_DOMAIN",
+    "VOBIZ_USERNAME",
+    "VOBIZ_PASSWORD",
+    "VOBIZ_NUMBER",
+)
+
+
+def load_env(path: Path) -> None:
+    if not path.exists():
+        return
+    for line in path.read_text().splitlines():
+        key, sep, value = line.strip().partition("=")
+        if sep and key and not key.startswith("#"):
+            os.environ.setdefault(key.strip(), value.strip().strip("'\""))
+
+
+async def trunk_id(lk: api.LiveKitAPI) -> str:
+    wanted = api.SIPOutboundTrunkInfo(
+        name=TRUNK_NAME,
+        address=os.environ["VOBIZ_SIP_DOMAIN"],
+        auth_username=os.environ["VOBIZ_USERNAME"],
+        auth_password=os.environ["VOBIZ_PASSWORD"],
+        numbers=[os.environ["VOBIZ_NUMBER"]],
+        destination_country="in",  # originate inside India
+    )
+    existing = await lk.sip.list_outbound_trunk(api.ListSIPOutboundTrunkRequest())
+    for trunk in existing.items:
+        if trunk.name == TRUNK_NAME:
+            # Settings may have changed in .env since the last run.
+            await lk.sip.update_outbound_trunk(trunk.sip_trunk_id, wanted)
+            return trunk.sip_trunk_id
+    request = api.CreateSIPOutboundTrunkRequest(trunk=wanted)
+    return (await lk.sip.create_outbound_trunk(request)).sip_trunk_id
+
+
+async def main() -> int:
+    load_env(Path(".env"))
+    missing = [key for key in REQUIRED if not os.environ.get(key)]
+    if missing:
+        print("missing in .env:", ", ".join(missing))
+        return 2
+    if len(sys.argv) != 2 or not sys.argv[1].startswith("+"):
+        print("usage: scripts/test-vobiz-call +91XXXXXXXXXX")
+        return 2
+
+    lk = api.LiveKitAPI()
+    try:
+        trunk = await trunk_id(lk)
+        print("LiveKit trunk:", trunk)
+        print("dialing", sys.argv[1], "from", os.environ["VOBIZ_NUMBER"], "...")
+        await lk.sip.create_sip_participant(
+            api.CreateSIPParticipantRequest(
+                sip_trunk_id=trunk,
+                sip_call_to=sys.argv[1],
+                room_name=ROOM,
+                participant_identity="phone-test",
+                wait_until_answered=True,
+            )
+        )
+        print("answered: the trunk works. Hanging up in 10 seconds.")
+        await asyncio.sleep(10)
+        return 0
+    except api.SipCallError as exc:
+        print("call failed:", exc)
+        return 1
+    finally:
+        try:
+            await lk.room.delete_room(api.DeleteRoomRequest(room=ROOM))  # ends the call
+        except Exception:
+            pass
+        await lk.aclose()
+
+
+if __name__ == "__main__":
+    sys.exit(asyncio.run(main()))

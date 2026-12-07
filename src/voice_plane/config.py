@@ -13,6 +13,8 @@ class Settings(BaseSettings):
     livekit_url: str = ""
     livekit_api_key: str = ""
     livekit_api_secret: str = ""
+    # LiveKit outbound SIP trunk used to place phone calls; empty disables POST /internal/calls.
+    sip_trunk_id: str = ""
     gemma_url: str = ""
     gemma_health_url: str = ""
     gemma_model: str = ""
@@ -37,6 +39,9 @@ class Settings(BaseSettings):
     # Audio gathered before a reply sentence plays while the reply model is still writing; both
     # share the GPU, and without it synthesis fell behind real time and playback broke mid-word.
     tts_prebuffer_ms: int = 500
+    # After the agent finishes speaking, how long the caller may stay quiet before the agent
+    # asks if they can hear it; a second silence ends the call. 0 disables it.
+    silence_nudge_ms: int = 5000
     # Local per-call records (transcript, timings, tokens, machine load) for review; empty
     # disables them. They hold caller speech as text, so they are pruned after the retention
     # period and never written to logs.
@@ -46,8 +51,9 @@ class Settings(BaseSettings):
     def missing(self) -> list[str]:
         missing = []
         # Empty means open access: anyone who can reach the page may start a session.
-        if self.demo_access_code and len(self.demo_access_code) < 16:
-            missing.append("demo_access_code (minimum 16 characters, or empty for open access)")
+        # Short codes are acceptable because guesses are rate-limited (see /voice/access).
+        if self.demo_access_code and len(self.demo_access_code) < 6:
+            missing.append("demo_access_code (minimum 6 characters, or empty for open access)")
         if len(self.internal_secret) < 32:
             missing.append("internal_secret (minimum 32 characters)")
         if self.voice_mode not in {"fake", "live"}:
@@ -67,6 +73,8 @@ class Settings(BaseSettings):
             missing.append("vad timing limits")
         if not 0 <= self.tts_prebuffer_ms <= 2000:
             missing.append("tts_prebuffer_ms (0 to 2000)")
+        if self.silence_nudge_ms and not 2000 <= self.silence_nudge_ms <= 30000:
+            missing.append("silence_nudge_ms (0, or 2000 to 30000)")
         if not 1 <= self.call_records_days <= 90:
             missing.append("call_records_days (1 to 90)")
         if self.voice_mode == "live":

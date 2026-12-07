@@ -239,3 +239,15 @@ footer {
     padding: 12px;
   }
 }
+#phone-form {
+  margin-top: 26px;
+  text-align: left;
+}
+#phone-form .prefix {
+  align-self: center;
+  color: #b6c5bf;
+  font-weight: 600;
+}
+#phone-form .hint {
+  margin-top: 10px;
+}

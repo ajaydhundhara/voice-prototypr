@@ -1,0 +1,43 @@
+#!/usr/bin/env python3
+"""Have the voice agent ring a phone and talk once it is answered.
+
+Usage: .venv/bin/python scripts/call +91XXXXXXXXXX [call-type]
+
+Needs the live services running (scripts/voice up) and SIP_TRUNK_ID in .env. The call ends
+when either side hangs up; `scripts/voice logs worker` follows it.
+"""
+
+import sys
+
+import httpx
+
+from voice_plane.config import Settings
+
+
+def main() -> int:
+    if len(sys.argv) not in (2, 3):
+        print("usage: scripts/call +91XXXXXXXXXX [call-type]")
+        return 2
+    s = Settings()
+    body = {"to": sys.argv[1], "call": sys.argv[2] if len(sys.argv) == 3 else ""}
+    print("ringing", body["to"], "...")
+    try:
+        response = httpx.post(
+            f"{s.internal_api_url}/internal/calls",
+            headers={"Authorization": "Bearer " + s.internal_secret},
+            json=body,
+            timeout=90,
+            trust_env=False,
+        )
+    except httpx.HTTPError as exc:
+        print("API not reachable:", exc)
+        return 1
+    if response.status_code == 201:
+        print("answered; the agent is on the call. Session", response.json()["id"])
+        return 0
+    print("failed:", response.status_code, response.text)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

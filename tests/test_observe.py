@@ -200,7 +200,10 @@ def test_report_shows_transcript_timings_tokens_context_and_machine_load():
     assert "context 3.0% of 100,000 · 2 messages" in text
     assert "caller_speech while speaking; error recognition_failed; 1 backchannel(s)" in text
     assert "new_turn" not in text
-    assert "Interruptions 1 · backchannels 1 · errors 1: recognition_failed (turn 1)" in text
+    assert (
+        "Interruptions 1 · backchannels 1 · caller silences 0 · "
+        "errors 1: recognition_failed (turn 1)"
+    ) in text
     assert "prompt cache this call: 3 hits, 6 stores" in text
     assert "swapped in during call 12 MB · pressure worst warn" in text
     assert "asr+llm  process exited during the call" in text

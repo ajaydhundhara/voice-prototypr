@@ -51,6 +51,11 @@ call_script:
     morning: नमस्ते जी, गुड मॉर्निंग
     afternoon: नमस्ते जी, गुड आफ्टरनून
     evening: नमस्ते जी, गुड ईवनिंग
+  # When the caller goes quiet after the agent has spoken (docs/specs/call-script.md,
+  # Caller silence): the nudge after the first silence, the goodbye after the second.
+  silence:
+    nudge: क्या मेरी आवाज़ आ रही है?
+    goodbye: लगता है अभी बात नहीं हो पा रही है। आपके समय के लिए धन्यवाद जी।
   # Verbatim answers shared by every call type (docs/specs/call-script.md, Step 3).
   # Scripted because each must carry its caveat or refusal in full, and two sentences is all
   # the speech gate allows: a model composing these drops the caveat for want of room.
